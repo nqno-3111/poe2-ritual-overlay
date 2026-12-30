@@ -57,7 +57,7 @@ LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
 FAIL = DATA / "last_fail.jpg"
-VERSION = "3.7"
+VERSION = "3.8"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -85,7 +85,8 @@ def load_config():
             f = cfg["sounds"].pop(old, None)
             if f:
                 cfg["sounds"].setdefault(new, f)
-    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div", "reroll_wait", "deferred_sound"):
+    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div", "reroll_wait", "deferred_sound",
+                "p0_chaos", "show_maybe"):
         cfg.pop(old, None)
     cfg["update_repo"] = cfg["update_repo"] or REPO
     if cfg["hotkey"] not in win.KEYS:
@@ -109,6 +110,7 @@ class Worker(QObject):
         self.cpu = ThreadPoolExecutor(1)
         self.near = {}
         self.dark = False
+        self.matcher = self.have = None
 
     def load(self, league, force=False):
         self.net.submit(self._load, league, force)
@@ -118,10 +120,13 @@ class Worker(QObject):
             db = PriceDB(DATA)
             how = db.load(league, force, self.status.emit)
             self.status.emit("กำลังเตรียมไอคอน")
-            refs = db.references()
-            if not refs:
-                raise RuntimeError("โหลดไอคอนไม่ได้")
-            self.ready.emit(db, Matcher(refs), how)
+            have = tuple(sorted((i["name"], i["icon"], db.icon_path(i["icon"]).exists()) for i in db.data["items"]))
+            if have != self.have:                    # ราคาเปลี่ยนแต่รายการไอเทมเหมือนเดิม ไม่ต้องสร้างใหม่ เครื่องไม่สะดุดตอนเล่น
+                refs = db.references()
+                if not refs:
+                    raise RuntimeError("โหลดไอคอนไม่ได้")
+                self.matcher, self.have = Matcher(refs), have
+            self.ready.emit(db, self.matcher, how)
         except Exception as e:
             log(traceback.format_exc())
             self.failed.emit(f"โหลดราคาไม่สำเร็จ: {e}")
@@ -275,7 +280,7 @@ class Main(QWidget):
             s.valueChanged.connect(self.save)
             return s
         self.t0 = QDoubleSpinBox(decimals=1, minimum=0, maximum=9999, singleStep=1, suffix=" chaos")
-        self.t0.setValue(self.cfg["p0_chaos"])
+        self.t0.setValue(self.cfg["min_chaos"])
         self.t0.valueChanged.connect(self.save)
         self.t1, self.t2, self.t3 = spin("p1_div"), spin("p2_div"), spin("p3_div")
         self.auto = QCheckBox("สแกนให้หลังคลิกสุ่มใหม่ (คลิกหนึ่งครั้ง อ่านจอหนึ่งครั้ง)", checked=self.cfg["auto_reroll"])
@@ -286,7 +291,7 @@ class Main(QWidget):
         self.vol = QSpinBox(minimum=0, maximum=100, suffix=" %", value=int(self.cfg["volume"]))
         self.always = QLineEdit(", ".join(self.cfg["always_show"]))
         self.ignore = QLineEdit(", ".join(self.cfg["ignore"]))
-        self.maybe = QCheckBox("ขึ้นเส้นประเมื่อรูปซ้ำและอาจถึงเกณฑ์ เช่น Perfect Chaos Orb", checked=self.cfg["show_maybe"])
+        self.maybe = QCheckBox("ขึ้นเส้นประที่ของรูปซ้ำซึ่งอาจแพง เช่น Chaos Orb กับ Perfect Chaos Orb", checked=self.cfg["show_same_art"])
         self.snd = QCheckBox("เปิดเสียง", checked=self.cfg["sound"])
 
         self.rec = QCheckBox("จดสถิติทุกรอบ", checked=self.cfg["stats"])
@@ -322,7 +327,7 @@ class Main(QWidget):
                          ("แสดงค้างไว้", self.sec), ("เตือนเมื่อสุ่มครบ", self.lim),
                          self.st, self.maybe, self.alb, self.rec,
                          ("GitHub สำหรับอัปเดต", self.repo), self.aup, self.b_old, self.b_rep), "ทั่วไป")
-        tabs.addTab(page(("เขียว (ไม่มีเสียง) ตั้งแต่", self.t0), ("ฟ้า ตั้งแต่", self.t1),
+        tabs.addTab(page(("เริ่มแสดง (เขียว ไม่มีเสียง) ตั้งแต่", self.t0), ("ฟ้า ตั้งแต่", self.t1),
                          ("ม่วง ตั้งแต่", self.t2), ("ส้ม ตั้งแต่", self.t3),
                          QLabel("เข็มขัด (ชมพู) และ Omen (ขาวแดง) เริ่มที่ราคาขั้นฟ้า"),
                          ("เตือนเสมอ (ชื่ออังกฤษ คั่นด้วย ,)", self.always), ("ไม่ต้องเตือน", self.ignore)), "เกณฑ์ราคา")
@@ -363,8 +368,9 @@ class Main(QWidget):
             self.guard = QTimer(self, interval=5000, timeout=self.look_admin)
             self.guard.start()
         self.peek()
-        self.hourly = QTimer(self, interval=61 * 60 * 1000, timeout=self.reload)
-        self.hourly.timeout.connect(self.peek)
+        self.fresh = QTimer(self, interval=15 * 60 * 1000, timeout=self.reload)
+        self.fresh.start()
+        self.hourly = QTimer(self, interval=61 * 60 * 1000, timeout=self.peek)
         self.hourly.start()
         if win.WINDOWS:
             self.poll = QTimer(self, interval=15, timeout=self.tick)
@@ -642,8 +648,8 @@ class Main(QWidget):
         vol = self.vol.value()
         if vol != self.cfg["volume"]:
             self.player.setup(vol, self.cfg["sounds"])
-        self.cfg.update(hotkey=self.key.currentText(), p0_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
-                        show_maybe=self.maybe.isChecked(), show_state=self.st.isChecked(), auto_update=self.aup.isChecked(),
+        self.cfg.update(hotkey=self.key.currentText(), min_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
+                        show_same_art=self.maybe.isChecked(), show_state=self.st.isChecked(), auto_update=self.aup.isChecked(),
                         auto_reroll=self.auto.isChecked(), wait=round(self.wait.value(), 2),
                         always_show=names(self.always), ignore=names(self.ignore),
                         show_seconds=self.sec.value(), volume=vol,
@@ -748,7 +754,7 @@ class Main(QWidget):
                 self.after.start(120)
             elif clicked and self.rows and self.overlay.isVisible() and self.cfg["auto_reroll"]:
                 self.tapped = self.row_at_cursor()
-                if self.tapped and (self.tapped["tier"] in (*GOOD, "check") or self.tapped["hit"].state == "last"):
+                if self.tapped and (self.tapped["tier"] in (*GOOD, "check")):
                     self.tap.start()
         if self.busy and time.monotonic() - self.since > 8:
             log("อ่านจอค้าง เริ่มตัวอ่านใหม่")
@@ -803,9 +809,14 @@ class Main(QWidget):
         if out and lim and self.stats.count >= lim:
             out[0] += f" ครบงบ {lim} แล้ว"
         if not worth(self.rows):
-            out.append(f"ไม่มีของ {self.cfg['p0_chaos']:g}c ขึ้นไป")
+            out.append(f"ไม่มีของ {self.cfg['min_chaos']:g}c ขึ้นไป")
         if odd:
             out.append(f"ไม่รู้จัก {odd} ชิ้น")
+        twin = {r["name"] for r in self.rows if r["tier"] == "twin" and not r["hit"].deferred}
+        if twin:                                     # แยกจากรูปไม่ได้ บอกชื่อไว้ ไม่ขึ้นราคาบนตัวของ
+            out.append("ดูชื่อเอง: " + ", ".join(sorted(twin)[:2]) + (f" +{len(twin) - 2}" if len(twin) > 2 else ""))
+        if self.db:
+            out.append(f"ราคาเช็ค {datetime.fromtimestamp(self.db.data['ts']):%H:%M}")
         out.append(f"v{VERSION}")                    # เห็นในเกมเลยว่ากรอบนี้มาจากเวอร์ชันไหน
         line = "   •   ".join(out)
         if not self.cfg["show_state"]:
@@ -849,8 +860,8 @@ class Main(QWidget):
     def judge(self, hits):
         rows = rank(hits, self.db, self.cfg)
         for r in rows:
-            if r["tier"] == "check" and not self.cfg["show_maybe"]:
-                r["tier"] = "low"
+            if r["tier"] == "check" and not self.cfg["show_same_art"]:
+                r["tier"] = "twin"
         return rows
 
     def learn(self, auto, same, changed):

@@ -224,14 +224,28 @@ def _soft(im):
     return cv2.GaussianBlur(im, (3, 3), SOFT)
 
 
-def _place(im, W, H, scale):
+def shapes(im, w, h):
+    """ไอเทมบางชนิดช่องใหญ่กว่ารูป เช่น focus ช่อง 2x3 แต่รูปเป็น 2x2 ห้ามยืดรูปให้เต็มช่อง
+    คืน [(w, h, คงสัดส่วนไหม)] ที่ต้องเตรียมไว้เทียบ"""
+    ih, iw = im.shape[:2]
+    if abs(iw / ih / (w / h) - 1) <= .06:
+        return [(w, h, False)]
+    k = min(w / iw, h / ih)                # จำนวนช่องต่อพิกเซลเมื่อย่อให้พอดีโดยไม่เสียสัดส่วน
+    own = max(1, round(iw * k)), max(1, round(ih * k))
+    return [(w, h, True), (w, h, False)] + ([(*own, False)] if own != (w, h) else [])
+
+
+def _place(im, W, H, scale, keep=False):
     """ย่อไอคอนให้เท่าที่เกมวาดจริง (วัดจากภาพในเกม: omen/currency ~97% ของช่อง, unique ~99%)"""
     im = im.astype(np.float32)
     im[..., :3] *= im[..., 3:] / 255       # คูณ alpha ก่อนย่อ ขอบจะได้ไม่เพี้ยน
     n = 4                                  # วางที่ความละเอียด 4 เท่าก่อน แล้วค่อยเฉลี่ยลง
     w, h = n * W, n * H
     kx, ky = scale * w / im.shape[1], scale * h / im.shape[0]
-    A = np.array([[kx, 0, w * (1 - scale) / 2 + kx / 2 - .5], [0, ky, h * (1 - scale) / 2 + ky / 2 - .5]], np.float32)
+    if keep:                               # วางกลางช่องตามสัดส่วนจริง
+        kx = ky = min(kx, ky)
+    A = np.array([[kx, 0, (w - kx * im.shape[1]) / 2 + kx / 2 - .5],
+                  [0, ky, (h - ky * im.shape[0]) / 2 + ky / 2 - .5]], np.float32)
     q = cv2.resize(cv2.warpAffine(im, A, (w, h), flags=cv2.INTER_LINEAR), (W, H), interpolation=cv2.INTER_AREA)
     q[..., :3] /= np.maximum(q[..., 3:] / 255, 1e-3)
     return np.clip(q, 0, 255)
@@ -253,12 +267,13 @@ class Matcher:
         """items: [{name, w, h, image(BGRA)}]"""
         groups = {}
         for it in items:
-            groups.setdefault((it["w"], it["h"]), []).append(it)
+            for w, h, keep in shapes(it["image"], it["w"], it["h"]):
+                groups.setdefault((w, h), []).append({**it, "keep": keep})
         self.sets = {}
         for (w, h), its in groups.items():
             R, M = [], []
             for it in its:
-                im = _place(it["image"], w * S, h * S, .99 if it.get("unique") else .97)
+                im = _place(it["image"], w * S, h * S, .99 if it.get("unique") else .97, it["keep"])
                 a = im[..., 3:] / 255
                 R.append(_soft(im[..., :3] * a + np.array(BG, np.float32) * (1 - a)).ravel())
                 M.append(np.repeat(_weights(w, h, a[..., 0])[..., None], 3, 2).ravel())
@@ -408,7 +423,8 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
         best[:, top] = fine
         for (c, r), row in zip(cells, best):
             o = np.argsort(-row)[:14]
-            clear = len(o) > 1 and row[o[0]] >= .64 and row[o[0]] - row[o[1]] >= .1    # โดนบังบางส่วนแต่ไม่มีตัวอื่นใกล้เคียง
+            rival = next((row[i] for i in o[1:] if names[i] != names[o[0]]), 1)    # ชื่อเดียวกันมีได้หลายรูป
+            clear = row[o[0]] >= .64 and row[o[0]] - rival >= .1    # โดนบังบางส่วนแต่ไม่มีตัวอื่นใกล้เคียง
             if row[o[0]] < ok and not clear:
                 continue
             nm = [names[i] for i in o if row[i] >= row[o[0]] - sure_gap]

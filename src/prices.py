@@ -1,4 +1,5 @@
-"""ราคาและไอคอนจาก poe.ninja เก็บไว้ในเครื่อง ดึงใหม่ไม่เกินชั่วโมงละครั้ง"""
+"""ราคาและไอคอนจาก poe.ninja เก็บไว้ในเครื่อง เว็บคำนวณราคาใหม่ราวชั่วโมงละครั้ง
+จึงถามทุก 15 นาทีว่าเปลี่ยนหรือยัง (ETag) หมวดที่ยังไม่เปลี่ยนไม่ต้องโหลดซ้ำ"""
 import base64
 import hashlib
 import http.client
@@ -16,22 +17,24 @@ import cv2
 import numpy as np
 
 API = "https://poe.ninja/poe2/api/economy"
-UA = "poe2-ritual-overlay/1.0 (personal use, hourly refresh)"
+UA = "poe2-ritual-overlay/1.0 (+https://github.com/nqno-3111/poe2-ritual-overlay)"
 ICON_HOSTS = ("assets.poe.ninja", "web.poecdn.com", "poe.ninja")
-MAX_AGE = 3600
+MAX_AGE = 870
 EXCHANGE = ["Ritual", "Idols", "Currency", "Fragments", "Abyss", "Breach", "Delirium",
-            "Essences", "SoulCores", "Runes", "Expedition"]
+            "Essences", "SoulCores", "Runes", "Expedition", "UncutGems", "LineageSupportGems",
+            "Verisium", "Forgemarks"]
 UNIQUES = ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks",
-           "UniqueCharms", "UniqueJewels", "UniqueTablets"]
+           "UniqueCharms", "UniqueJewels", "UniqueTablets", "PrecursorTablets"]
 
 
-def _get(url, limit=30_000_000, tries=3):
+def _get(url, limit=30_000_000, tries=3, head=None, meta=False):
     """ลองซ้ำเมื่อเน็ตสะดุดหรือเซิร์ฟเวอร์ให้รอ"""
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    req = urllib.request.Request(url, headers=head or {"User-Agent": UA})
     for n in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
-                return r.read(limit)
+                body = r.read(limit)
+                return (body, r.headers.get("ETag") or "") if meta else body
         except urllib.error.HTTPError as e:
             if n == tries - 1 or e.code not in (408, 429, 500, 502, 503, 504):
                 raise
@@ -50,6 +53,23 @@ def _write(path, data):
 
 def _api(path, **q):
     return json.loads(_get(f"{API}{path}" + ("?" + urllib.parse.urlencode(q) if q else "")))
+
+
+class Same(Exception):
+    """เว็บตอบว่าราคายังไม่เปลี่ยนจากที่มีอยู่"""
+
+
+def _overview(path, tag, **q):
+    """คืน (ข้อมูล, ETag)  ส่ง ETag เดิมไปด้วย ถ้าราคาไม่เปลี่ยนเว็บจะตอบสั้นๆ แทนการส่งทั้งก้อน"""
+    head = {"User-Agent": UA, **({"If-None-Match": tag} if tag else {})}
+    url = f"{API}{path}?" + urllib.parse.urlencode(q)
+    try:
+        body, etag = _get(url, head=head, meta=True)
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            raise Same from None
+        raise
+    return json.loads(body), etag
 
 
 def _num(v):
@@ -86,7 +106,7 @@ def parse_exchange(d):
             url = "https://web.poecdn.com" + url
         vol = _num(ln.get("volumePrimaryValue"))
         yield {"name": it.get("name", ln["id"]), "v": v, "lo": v, "hi": v, "icon": url, "w": 1, "h": 1,
-               "unique": False, "thin": vol is not None and v >= .5 and vol < 2 * v}
+               "unique": False, "n": vol or 0, "thin": vol is not None and v >= .5 and vol < 2 * v}
 
 
 def parse_uniques(d):
@@ -102,7 +122,8 @@ def parse_uniques(d):
         vals = [_num(x["primaryValue"]) for x in pool if x.get("name") != same] + [_num(main["primaryValue"])]
         w, h = icon_cells(url)
         yield {"name": same or "?", "v": _num(main["primaryValue"]), "lo": min(vals), "hi": max(vals),
-               "icon": url, "w": w, "h": h, "unique": True, "thin": (_num(main.get("listingCount")) or 0) < 5}
+               "icon": url, "w": w, "h": h, "unique": True, "n": _num(main.get("listingCount")) or 0,
+               "thin": (_num(main.get("listingCount")) or 0) < 5}
 
 
 class PriceDB:
@@ -122,7 +143,7 @@ class PriceDB:
         except Exception:
             pass
         d = self.data
-        fresh = bool(d["items"]) and 0 <= time.time() - d["ts"] < MAX_AGE and league in ("auto", d["league"])
+        fresh = bool(d["items"]) and "tags" in d and 0 <= time.time() - d["ts"] < MAX_AGE and league in ("auto", d["league"])
         how = "cache"
         if force or not fresh or d.get("failed"):
             # หมวดที่พลาดรอบก่อนดึงใหม่เฉพาะหมวดนั้น หมวดที่ดีแล้วไม่ต้องดึงซ้ำ
@@ -142,13 +163,18 @@ class PriceDB:
 
     def _use(self, d):
         self.data = d
-        self.by_name = {i["name"]: i for i in d["items"]}
+        self.by_name = {}
+        for i in d["items"]:                         # ชื่อเดียวกันหลายรูปหรือหลายฐาน ใช้ราคาตัวที่คนขายเยอะสุด
+            old = self.by_name.get(i["name"])
+            if not old or i.get("n", 0) > old.get("n", 0):
+                self.by_name[i["name"]] = i
 
     def _download(self, league, log, only=None):
         if league == "auto":
             league = _api("/leagues")[0]["id"]           # ตัวแรกคือลีกปัจจุบัน
         old = self.data if self.data["league"] == league else {"items": [], "ex": 0, "chaos": 0, "ts": 0}
-        items, core, failed = [], {}, []
+        items, core, failed, tags, moved = [], {}, [], dict(old.get("tags") or {}), False
+        tried = 0
         jobs = [(t, "/exchange/current/overview", parse_exchange) for t in EXCHANGE] + \
                [(t, "/stash/current/item/overview", parse_uniques) for t in UNIQUES]
         for n, (t, path, parse) in enumerate(jobs, 1):
@@ -158,7 +184,8 @@ class PriceDB:
                 continue
             log(f"กำลังดึงราคา {n}/{len(jobs)}: {t}")
             try:
-                d = _api(path, league=league, type=t)
+                tried += 1
+                d, tag = _overview(path, tags.get(t) if keep else "", league=league, type=t)
                 c = d.get("core") or {}
                 k = 1.0
                 if c.get("primary", "divine") != "divine":   # แปลงทุกอย่างเป็น divine
@@ -171,19 +198,25 @@ class PriceDB:
                     for f in ("v", "lo", "hi"):
                         g[f] *= k
                 items += got
+                moved = True
+                tags[t] = tag
                 if not core and k == 1.0:
                     core = c
+            except Same:
+                items += keep
             except Exception as e:
-                failed.append(t)
+                if getattr(e, "code", 0) not in (400, 404):      # ลีกนี้ไม่มีหมวดนี้ ไม่ต้องลองซ้ำ
+                    failed.append(t)
                 items += keep                        # ใช้ราคาเดิมของหมวดนี้ ดีกว่าหายทั้งหมวด
                 log(f"ข้าม {t}: {e}")
             time.sleep(.4)
-        if not items:
+        if not items or len(failed) == tried:
             raise RuntimeError("poe.ninja ไม่ส่งราคากลับมา")
         r = core.get("rates") or {}
         return {"ts": old["ts"] if only is not None else time.time(), "league": league,
                 "ex": _num(r.get("exalted")) or old["ex"], "chaos": _num(r.get("chaos")) or old["chaos"],
-                "items": items, "failed": failed}
+                "items": items, "failed": failed, "tags": tags,
+                "moved": time.time() if moved else old.get("moved") or old["ts"]}
 
     # ---------- ไอคอน ----------
     def icon_path(self, url):
@@ -221,7 +254,8 @@ class PriceDB:
         out, seen = [], set()
         for i in self.data["items"]:
             p = self.icon_path(i["icon"])
-            if i["name"] in seen or not p.exists():
+            key = i["name"], i["icon"]
+            if key in seen or not p.exists():
                 continue
             b = p.read_bytes()
             im = cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_UNCHANGED) if b else None
@@ -233,7 +267,7 @@ class PriceDB:
                 continue
             if im.shape[2] == 3:
                 im = cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)
-            seen.add(i["name"])
+            seen.add(key)
             out.append({"name": i["name"], "w": i["w"], "h": i["h"], "unique": i["unique"], "image": im})
         return out
 

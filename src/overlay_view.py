@@ -27,10 +27,12 @@ def rank(hits, db, cfg):
 
     rate = db.data["chaos"]                          # 1 div เท่ากับกี่ chaos
     floor = {"p3": cfg["p3_div"], "p2": cfg["p2_div"], "p1": cfg["p1_div"],
-             "p0": cfg["p0_chaos"] / rate if rate else cfg["p1_div"]}
+             "p0": cfg["min_chaos"] / rate if rate else cfg["p1_div"]}
 
     def level(v):
-        return next((t for t in ("p3", "p2", "p1", "p0") if v >= floor[t]), "low")
+        if v < floor["p0"]:                          # ต่ำกว่าราคาขั้นต่ำ = ไม่แสดงอะไรเลย ไม่ว่าขั้นอื่นตั้งไว้เท่าไร
+            return "low"
+        return next((t for t in ("p3", "p2", "p1") if v >= floor[t]), "p0")
     out = []
     for h in hits:
         its = [db.by_name[n] for n in h.names if n in db.by_name]
@@ -70,8 +72,7 @@ def worth(rows):
 
 def losing(rows):
     """ของที่จะหายถ้าไม่ผ่อนหรือซื้อก่อนสุ่มใหม่หรือออกแมพ เรียงจากแพงสุด = ลำดับที่ควรใช้แต้มก่อน"""
-    return sorted((r for r in rows if r["v"] is not None and
-                   (r["hit"].state == "last" or r["hit"].state == "new" and r["tier"] in GOOD)),
+    return sorted((r for r in rows if r["tier"] in GOOD and r["hit"].state in ("last", "new")),
                   key=lambda r: -r["v"])
 
 
@@ -158,8 +159,7 @@ def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note="", state=True):
               r["label"], size, 235)
     for r in rows if state else ():
         h = r["hit"]
-        # โอกาสสุดท้ายบอกทุกราคา เพราะเสียแต้มผ่อนไปแล้ว ที่เหลือบอกเฉพาะชิ้นที่มีกรอบสี
-        if h.state != "last" and r["tier"] not in order:
+        if r["tier"] not in order:                       # บอกเฉพาะชิ้นที่มีกรอบสี ของถูกไม่ขึ้นอะไรเลย
             continue
         txt, back, ink = {"last": ("สุดท้าย!", QColor(225, 18, 30), QColor(255, 255, 255)),
                           "new": ("หาย", QColor(255, 196, 60), QColor(28, 18, 0)),
