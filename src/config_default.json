@@ -6,7 +6,6 @@
   "p2_div": 5.0,
   "p3_div": 10.0,
   "show_maybe": true,
-  "deferred_sound": false,
   "auto_reroll": true,
   "always_show": [
     "Mageblood",

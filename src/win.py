@@ -34,6 +34,12 @@ def game_rect(title):
     return (pt.x, pt.y, r.right, r.bottom), u32.GetForegroundWindow() == hwnd
 
 
+def old_copy():
+    """มีหน้าต่างของโปรแกรมนี้เวอร์ชันก่อน 3.5 เปิดอยู่ไหม"""
+    names = [""] + [f" {v}" for v in ("2.0", "2.1", "3.0", "3.1", "3.2", "3.3", "3.4")]
+    return WINDOWS and any(u32.FindWindowW(None, "PoE2 Ritual Overlay" + n) for n in names)
+
+
 def key_down(vk):
     """กดอยู่ หรือเพิ่งกดแล้วปล่อยไปตั้งแต่ถามครั้งก่อน (กันพลาดคลิกเร็วๆ ตอนเครื่องหน่วง)"""
     return bool(u32.GetAsyncKeyState(vk) & 0x8001)

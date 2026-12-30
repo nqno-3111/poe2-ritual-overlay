@@ -68,9 +68,10 @@ def worth(rows):
     return sorted((r for r in rows if r["tier"] in GOOD), key=lambda r: (r["tier"] != "belt", -r["v"]))
 
 
-def sounds_for(rows, deferred=False):
-    """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น ขั้น p0 มีแต่สี ไม่มีเสียง  deferred = ให้ของที่ผ่อนไว้ร้องด้วย"""
-    good = [r for r in worth(rows) if (deferred or not r["hit"].deferred) and (r["own"] or r["tier"] != "p0")]
+def sounds_for(rows):
+    """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น ขั้น p0 มีแต่สี ไม่มีเสียง
+    ของที่ค้างข้ามรอบ (กรอบทองของเกม) ไม่ร้องซ้ำ จะได้รู้ว่าเสียงดังเพราะของใหม่"""
+    good = [r for r in worth(rows) if not r["hit"].deferred and (r["own"] or r["tier"] != "p0")]
     return [r["own"] or r["tier"] for r in good[:4]]
 
 

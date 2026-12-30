@@ -32,7 +32,7 @@ CONFIG = HERE / "config.json"
 LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
-VERSION = "3.4"
+VERSION = "3.5"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -60,7 +60,7 @@ def load_config():
             f = cfg["sounds"].pop(old, None)
             if f:
                 cfg["sounds"].setdefault(new, f)
-    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div", "reroll_wait"):
+    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div", "reroll_wait", "deferred_sound"):
         cfg.pop(old, None)
     cfg["update_repo"] = cfg["update_repo"] or REPO
     if cfg["hotkey"] not in win.KEYS:
@@ -254,7 +254,6 @@ class Main(QWidget):
         self.always = QLineEdit(", ".join(self.cfg["always_show"]))
         self.ignore = QLineEdit(", ".join(self.cfg["ignore"]))
         self.maybe = QCheckBox("ขึ้นเส้นประเมื่อรูปซ้ำและอาจถึงเกณฑ์ เช่น Perfect Chaos Orb", checked=self.cfg["show_maybe"])
-        self.dsnd = QCheckBox("ให้ของที่ผ่อนไว้แล้วร้องเตือนด้วยทุกรอบ", checked=self.cfg["deferred_sound"])
         self.snd = QCheckBox("เปิดเสียง", checked=self.cfg["sound"])
 
         self.rec = QCheckBox("จดสถิติทุกรอบ", checked=self.cfg["stats"])
@@ -303,7 +302,7 @@ class Main(QWidget):
             w.editingFinished.connect(self.save)
         for w in (self.sec, self.vol, self.lim):
             w.valueChanged.connect(self.save)
-        for w in (self.maybe, self.dsnd, self.snd, self.rec, self.alb):
+        for w in (self.maybe, self.snd, self.rec, self.alb):
             w.toggled.connect(self.save)
         self.b_ref.clicked.connect(lambda: self.reload(True))
         self.b_img.clicked.connect(self.try_file)
@@ -342,7 +341,6 @@ class Main(QWidget):
         lay = QVBoxLayout(w)
         top = QFormLayout()
         top.addRow(self.snd)
-        top.addRow(self.dsnd)
         top.addRow("ความดัง", self.vol)
         lay.addLayout(top)
         lay.addWidget(box)
@@ -591,7 +589,7 @@ class Main(QWidget):
         if vol != self.cfg["volume"]:
             self.player.setup(vol, self.cfg["sounds"])
         self.cfg.update(hotkey=self.key.currentText(), p0_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
-                        show_maybe=self.maybe.isChecked(), deferred_sound=self.dsnd.isChecked(),
+                        show_maybe=self.maybe.isChecked(),
                         auto_reroll=self.auto.isChecked(), wait=round(self.wait.value(), 2),
                         always_show=names(self.always), ignore=names(self.ignore),
                         show_seconds=self.sec.value(), volume=vol,
@@ -709,6 +707,7 @@ class Main(QWidget):
             out.append(f"ไม่มีของ {self.cfg['p0_chaos']:g}c ขึ้นไป")
         if odd:
             out.append(f"ไม่รู้จัก {odd} ชิ้น")
+        out.append(f"v{VERSION}")                    # เห็นในเกมเลยว่ากรอบนี้มาจากเวอร์ชันไหน
         return "   •   ".join(out)
 
     def disarm(self):
@@ -799,7 +798,7 @@ class Main(QWidget):
         self.overlay.show_rows(rows, *self.grid, self.cfg["show_seconds"], note or self.note())
         self.last.setText("ครั้งล่าสุด: " + (note or summary(rows)))
         if self.cfg["sound"] and not same:
-            self.player.play(sounds_for(rows, self.cfg["deferred_sound"]))
+            self.player.play(sounds_for(rows))
 
     # ---------- ทดลองกับไฟล์ ----------
     def try_file(self):
@@ -853,11 +852,18 @@ def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
     sys.excepthook = lambda *a: log("".join(traceback.format_exception(*a)))
-    lock = QLockFile(str(DATA / "running.lock"))      # เปิดซ้อนสองตัวแล้วเสียงกับกรอบจะซ้ำกัน
+    # เปิดซ้อนสองตัวแล้วเสียงกับกรอบจะทับกัน ล็อกไว้ที่เดียวทั้งเครื่อง แม้แตก zip ไว้คนละโฟลเดอร์
+    temp = QStandardPaths.writableLocation(QStandardPaths.TempLocation)
+    lock = QLockFile(str(Path(temp) / "poe2-ritual-overlay.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
         QMessageBox.information(None, "PoE2 Ritual Overlay", "โปรแกรมเปิดอยู่แล้ว ดูที่แถบงานด้านล่าง")
         return
+    while win.old_copy():                            # ตัวก่อน 3.5 ไม่รู้จักล็อกนี้ ต้องดูจากหน้าต่าง
+        ask = ("มีโปรแกรมเวอร์ชันเก่าเปิดค้างอยู่ มันจะวาดกรอบแบบเก่าทับ เช่น ทำของที่ผ่อนแล้วให้มืด"
+               "\n\nปิดหน้าต่าง PoE2 Ritual Overlay ตัวเก่าก่อน แล้วกด Retry")
+        if QMessageBox.warning(None, "PoE2 Ritual Overlay", ask, QMessageBox.Retry | QMessageBox.Ignore) != QMessageBox.Retry:
+            break
     w = Main()
     w.show()
     code = app.exec()
