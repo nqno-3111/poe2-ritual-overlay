@@ -9,12 +9,13 @@ from PySide6.QtWidgets import QWidget
 
 from engine import COLS, ROWS
 
-# belt = เข็มขัด unique, omen = omen ทุกตัว, p1-p3 = ของอื่นตามขั้นราคา, check = รูปซ้ำ อาจถึงเกณฑ์
-COLOR = {"belt": QColor(255, 64, 196), "omen": QColor(235, 22, 34), "p1": QColor(60, 190, 255),
-         "p2": QColor(255, 214, 40), "p3": QColor(166, 92, 255), "check": QColor(255, 255, 255),
-         "low": QColor(120, 120, 126), "unknown": QColor(120, 120, 126)}
+# p0-p3 = ขั้นราคาจากถูกไปแพง (เขียว ฟ้า ม่วง ส้ม), belt = เข็มขัด unique, omen = omen ตั้งแต่ขั้น p1
+# check = รูปซ้ำ อาจถึงเกณฑ์
+COLOR = {"p0": QColor(88, 214, 104), "p1": QColor(52, 172, 255), "p2": QColor(178, 84, 255),
+         "p3": QColor(255, 140, 20), "omen": QColor(240, 20, 34), "belt": QColor(255, 64, 196),
+         "check": QColor(255, 255, 255), "low": QColor(120, 120, 126), "unknown": QColor(120, 120, 126)}
 MX, MT, MB = .6, .6, .8            # ขอบเผื่อรอบตาราง หน่วยเป็นช่อง
-GOOD = ("belt", "omen", "p1", "p2", "p3")
+GOOD = ("belt", "omen", "p0", "p1", "p2", "p3")
 PULSE = ("belt", "p3")
 
 
@@ -24,8 +25,12 @@ def rank(hits, db, cfg):
     ignore = {n.strip().lower() for n in cfg["ignore"] if n.strip()}
     own = {n.strip().lower(): f for n, f in cfg["item_sounds"] if n.strip()}
 
+    rate = db.data["chaos"]                          # 1 div เท่ากับกี่ chaos
+    floor = {"p3": cfg["p3_div"], "p2": cfg["p2_div"], "p1": cfg["p1_div"],
+             "p0": cfg["p0_chaos"] / rate if rate else cfg["p1_div"]}
+
     def level(v):
-        return next((t for t in ("p3", "p2", "p1") if v >= cfg[t + "_div"]), "low")
+        return next((t for t in ("p3", "p2", "p1", "p0") if v >= floor[t]), "low")
     out = []
     for h in hits:
         its = [db.by_name[n] for n in h.names if n in db.by_name]
@@ -45,7 +50,7 @@ def rank(hits, db, cfg):
         elif level(lo) != tier:                      # เช่น Chaos Orb กับ Perfect Chaos Orb ใช้รูปเดียวกัน
             tier = "check" if level(lo) == "low" else level(lo)
         if mine and tier in ("low", "check"):
-            tier = "p1"
+            tier = "p0"
         omen = main["name"].startswith("Omen of")
         if tier in ("p1", "p2", "p3"):               # ถึงเกณฑ์แล้ว ค่อยแยกหมวดที่มีสีของตัวเอง
             tier = "omen" if omen else "belt" if main["unique"] and (h.w, h.h) == (2, 1) else tier
@@ -64,8 +69,8 @@ def worth(rows):
 
 
 def sounds_for(rows, deferred=False):
-    """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น  deferred = ให้ของที่ผ่อนไว้ร้องด้วย"""
-    good = [r for r in worth(rows) if deferred or not r["hit"].deferred]
+    """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น ขั้น p0 มีแต่สี ไม่มีเสียง  deferred = ให้ของที่ผ่อนไว้ร้องด้วย"""
+    good = [r for r in worth(rows) if (deferred or not r["hit"].deferred) and (r["own"] or r["tier"] != "p0")]
     return [r["own"] or r["tier"] for r in good[:4]]
 
 
@@ -91,15 +96,15 @@ def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
         f.setBold(True)
         return f
 
-    def faint(r, txt, size, alpha, ink=QColor(255, 255, 255), edge=QColor(0, 0, 0)):
+    def faint(r, txt, size, alpha):
         while QFontMetricsF(text_font(size)).horizontalAdvance(txt) > r.width() and size > pitch * .11:
             size *= .95
         p.setFont(text_font(size))
         d = max(1.0, pitch * .012)
-        p.setPen(_alpha(edge, alpha))
+        p.setPen(QColor(0, 0, 0, alpha))
         for dx, dy in ((d, d), (-d, d), (d, -d), (-d, -d)):
             p.drawText(r.translated(dx, dy), Qt.AlignCenter, txt)
-        p.setPen(_alpha(ink, alpha))
+        p.setPen(QColor(255, 255, 255, alpha))
         p.drawText(r, Qt.AlignCenter, txt)
 
     def glow(b, col, reach, power):
@@ -118,16 +123,17 @@ def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
             p.drawRect(b)
         p.restore()
 
-    order = {t: n for n, t in enumerate(("check", "p1", "p2", "omen", "p3", "belt"))}
+    order = {t: n for n, t in enumerate(("check", "p0", "p1", "p2", "p3", "omen", "belt"))}
     for r in sorted((r for r in rows if r["tier"] in order), key=lambda r: order[r["tier"]]):
         h, t, col = r["hit"], r["tier"], QColor(COLOR[r["tier"]])
         g = pitch * .035
         b = QRectF(h.col * pitch + g, h.row * pitch + g, h.w * pitch - 2 * g, h.h * pitch - 2 * g)
-        if t in GOOD:
-            beat = .5 + .5 * math.sin(phase * 4) if t in PULSE else .5
-            glow(b, col, pitch * (.42 if t in PULSE else .3), 34 + 26 * beat)
-            p.fillRect(b, QColor(255, 255, 255, 105) if t == "omen" else _alpha(col, 54))      # ย้อมสีทั้งช่อง
-        pen = QPen(col, max(2.0, pitch * (.02 if t == "check" else .06)))
+        # มีแค่กรอบกับราคา ไม่ย้อมสีทับไอเทม
+        if t in PULSE:
+            glow(b, col, pitch * .2, 40 + 30 * math.sin(phase * 4))
+        elif t not in ("check", "p0"):
+            glow(b, col, pitch * .1, 26)
+        pen = QPen(col, max(1.5, pitch * {"check": .02, "p0": .035}.get(t, .05)))
         pen.setJoinStyle(Qt.MiterJoin)
         if t == "check":
             pen.setDashPattern([4, 4])
@@ -135,12 +141,12 @@ def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
         p.setBrush(Qt.NoBrush)
         p.drawRect(b)
         if t == "omen":                                  # ขาวแดงแบบป้าย divine: กรอบแดง เส้นในขาว
-            i = pitch * .055
-            p.setPen(QPen(QColor(255, 255, 255), max(1.5, pitch * .035)))
+            i = pitch * .042
+            p.setPen(QPen(QColor(255, 255, 255), max(1.2, pitch * .026)))
             p.drawRect(b.adjusted(i, i, -i, -i))
-        size = pitch * .2
-        faint(QRectF(b.left() + pitch * .05, b.bottom() - size * 1.6, b.width() - pitch * .1, size * 1.4),
-              r["label"], size, *((225, QColor(200, 0, 14), QColor(255, 255, 255)) if t == "omen" else (185,)))
+        size = pitch * .215
+        faint(QRectF(b.left() + pitch * .06, b.bottom() - size * 1.65, b.width() - pitch * .12, size * 1.4),
+              r["label"], size, 235)
     if note:
         faint(QRectF(pitch, ROWS * pitch + pitch * .15, (COLS - 2) * pitch, pitch * .5), note, pitch * .24, 170)
 

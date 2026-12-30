@@ -94,6 +94,11 @@ def find_grid(img, screen_h=None, near=None, min_score=0.45):
     return None
 
 
+def still_there(img, g):
+    """ตารางยังอยู่ที่เดิมไหม ใช้ตอนรู้ตำแหน่งแน่แล้วแต่มีอะไรบังเส้นบางส่วน"""
+    return _valid_cells(img, g.x, g.y, g.pitch) >= .45
+
+
 def _search(img, pitches):
     # ขั้นหยาบ: ให้ช่องกว้างราว 36 พิกเซล
     f = min(1.0, 36 / pitches[0])
@@ -243,6 +248,12 @@ def _place(im, W, H, scale):
     return np.clip(q, 0, 255)
 
 
+def pool(X, w, h):
+    """เฉลี่ยทีละ 2x2 พิกเซล"""
+    q = X.reshape(len(X), h * S // 2, 2, w * S // 2, 2, 3)
+    return q.mean((2, 4), dtype=np.float32).reshape(len(X), -1)
+
+
 def to_gray(X):
     q = X.reshape(len(X), -1, 3)
     return np.repeat((q @ np.array([.114, .587, .299], np.float32))[..., None], 3, 2).reshape(len(X), -1)
@@ -265,7 +276,10 @@ class Matcher:
             R, M = np.array(R, np.float32) / 255, np.array(M, np.float32)
             M /= M.sum(1, keepdims=True)
             nm = [i["name"] for i in its]
-            self.sets[w, h] = self._prep(nm, R, M), self._prep(nm, to_gray(R), M)
+            r, m = pool(R, w, h), pool(M, w, h)          # ชุดย่อครึ่ง ใช้คัดตัวที่มีลุ้นก่อน เร็วกว่าราว 4 เท่า
+            m /= m.sum(1, keepdims=True)
+            self.sets[w, h] = (self._prep(nm, R, M), self._prep(nm, to_gray(R), M),
+                               self._prep(nm, r, m), self._prep(nm, to_gray(r), m))
 
     @staticmethod
     def _prep(names, R, M):
@@ -273,9 +287,9 @@ class Matcher:
         var = (M * R * R).sum(1) - mu ** 2
         return names, (M * R).T, M.T, mu, np.sqrt(np.maximum(var, 1e-6))
 
-    def refs(self, size, gray=False, only=None):
-        """เมทริกซ์ของไอคอนอ้างอิง  only = เอาเฉพาะลำดับเหล่านี้"""
-        _, MR, M, mu, sd = self.sets[size][gray]
+    def refs(self, size, kind=0, only=None):
+        """เมทริกซ์ของไอคอนอ้างอิง  kind: 0 สี, 1 ขาวดำ, 2 สีย่อครึ่ง, 3 ขาวดำย่อครึ่ง  only = เอาเฉพาะลำดับเหล่านี้"""
+        _, MR, M, mu, sd = self.sets[size][kind]
         return (MR, M, mu, sd) if only is None else (MR[:, only], M[:, only], mu[only], sd[only])
 
 
@@ -347,7 +361,7 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
     fl = _soft(big).astype(np.float32) / 255
     cands = []
     shifts = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)]
-    for (w, h), ((names, *_), _g) in matcher.sets.items():
+    for (w, h), ((names, *_), *_g) in matcher.sets.items():
         cells = [(c, r) for r in range(ROWS - h + 1) for c in range(COLS - w + 1)
                  if occ[r:r + h, c:c + w].mean() >= .75 and occ[r:r + h, c:c + w].any()]
         if not cells:
@@ -363,13 +377,18 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
             if isg.any():
                 sc[isg] = score(to_gray(X[isg]), gray)
             return sc
-        # รอบแรกเทียบทุกตัวแบบไม่เยื้อง แล้วลองเยื้องทีละพิกเซลเฉพาะตัวที่มีลุ้น
+        # รอบแรกเทียบทุกตัวด้วยภาพย่อ แล้วเทียบละเอียดพร้อมลองเยื้องทีละพิกเซลเฉพาะตัวที่มีลุ้น
         size = (w, h)
-        best = rate(cut(0, 0), matcher.refs(size), matcher.refs(size, True))
-        top = np.unique(np.argpartition(-best, min(15, best.shape[1] - 1), axis=1)[:, :16])
-        color, gray = matcher.refs(size, False, top), matcher.refs(size, True, top)
-        for dx, dy in shifts[1:]:
-            best[:, top] = np.maximum(best[:, top], rate(cut(dx, dy), color, gray))
+        rough = rate(pool(cut(0, 0), w, h), matcher.refs(size, 2), matcher.refs(size, 3))
+        hope = rough.max(1) > .5                         # ช่องที่ไม่ใกล้เคียงขนาดนี้เลย ข้ามไป
+        cells, isg, rough = [c for c, k in zip(cells, hope) if k], isg[hope], rough[hope]
+        if not cells:
+            continue
+        top = np.unique(np.argpartition(-rough, min(11, rough.shape[1] - 1), axis=1)[:, :12])
+        color, gray = matcher.refs(size, 0, top), matcher.refs(size, 1, top)
+        fine = np.max([rate(cut(dx, dy), color, gray) for dx, dy in shifts], axis=0)
+        best = np.full(rough.shape, -1, np.float32)
+        best[:, top] = fine
         for (c, r), row in zip(cells, best):
             o = np.argsort(-row)[:14]
             if row[o[0]] < ok:

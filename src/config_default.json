@@ -1,13 +1,13 @@
 {
   "league": "auto",
   "hotkey": "F7",
+  "p0_chaos": 5.0,
   "p1_div": 1.0,
   "p2_div": 5.0,
   "p3_div": 10.0,
   "show_maybe": true,
   "deferred_sound": false,
   "auto_reroll": true,
-  "reroll_wait": 0.7,
   "always_show": [
     "Mageblood",
     "Headhunter"
@@ -22,5 +22,7 @@
   "stats": true,
   "album": true,
   "roll_limit": 0,
-  "update_repo": ""
+  "update_repo": "",
+  "wait": 0.6,
+  "wait_floor": 0.3
 }

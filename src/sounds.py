@@ -9,8 +9,8 @@ from PySide6.QtCore import QObject, QTimer
 import win
 
 RATE = 44100
-EVENTS = {"belt": "เข็มขัดแพง (ชมพู)", "omen": "Omen (ขาวแดง)", "p1": "ของอื่น ขั้น 1 (ฟ้า)",
-          "p2": "ของอื่น ขั้น 2 (เหลือง)", "p3": "ของอื่น ขั้น 3 (ม่วง)"}
+EVENTS = {"belt": "เข็มขัดแพง (ชมพู)", "omen": "Omen (ขาวแดง)", "p1": "ของอื่น 1 div+ (ฟ้า)",
+          "p2": "ของอื่น 5 div+ (ม่วง)", "p3": "ของอื่น 10 div+ (ส้ม)"}
 
 
 def _tone(hz, sec, kind):

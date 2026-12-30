@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
 
 import updater
 import win
-from engine import Matcher, check_item, find_grid, scan
+from engine import Grid, Matcher, check_item, find_grid, scan, still_there
 from overlay_view import COLOR, GOOD, Overlay, paint, rank, sounds_for, summary, worth
 from prices import PriceDB
 from sounds import EVENTS, Player, import_file
@@ -32,7 +32,7 @@ CONFIG = HERE / "config.json"
 LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
-VERSION = "3.3"
+VERSION = "3.4"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -60,7 +60,7 @@ def load_config():
             f = cfg["sounds"].pop(old, None)
             if f:
                 cfg["sounds"].setdefault(new, f)
-    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div"):
+    for old in ("jackpot_div", "high_div", "mid_div", "omen_div", "dim_cheap", "tier1_div", "tier2_div", "reroll_wait"):
         cfg.pop(old, None)
     cfg["update_repo"] = cfg["update_repo"] or REPO
     if cfg["hotkey"] not in win.KEYS:
@@ -100,20 +100,34 @@ class Worker(QObject):
             log(traceback.format_exc())
             self.failed.emit(f"โหลดราคาไม่สำเร็จ: {e}")
 
-    def scan(self, rect, matcher):
-        self.cpu.submit(self._scan, rect, matcher)
+    def scan(self, rect, matcher, known=None):
+        self.cpu.submit(self._scan, rect, matcher, known)
 
-    def _scan(self, rect, matcher):
+    def _scan(self, rect, matcher, known):
+        """known = ตำแหน่งตารางที่เพิ่งเจอ (หลังคลิกสุ่ม) จับภาพเฉพาะตรงนั้น เร็วกว่าทั้งจอ"""
         try:
             t = time.perf_counter()
-            img = win.grab(rect)                      # อ่านจอหนึ่งครั้งต่อการกดหนึ่งครั้ง
-            size = rect[2:]
-            g = find_grid(img, near=self.near.get(size))
+            size, ox, oy = rect[2:], 0, 0
+            if known:
+                m = known.pitch * 1.4
+                ox, oy = max(0, int(known.x - m)), max(0, int(known.y - m))
+                w = min(size[0], int(known.x + 12 * known.pitch + m)) - ox
+                h = min(size[1], int(known.y + 10 * known.pitch + m)) - oy
+                img = win.grab((rect[0] + ox, rect[1] + oy, w, h))     # อ่านจอหนึ่งครั้งต่อการกดหนึ่งครั้ง
+                near = Grid(known.x - ox, known.y - oy, known.pitch)
+                g = near if still_there(img, near) else find_grid(img, near=near, screen_h=size[1])
+            else:
+                img = win.grab(rect)
+                g = find_grid(img, near=self.near.get(size))
+            took = time.perf_counter() - t
             hits = scan(img, g, matcher) if g else []
+            shot = self._crop(img, g) if g else None
             if g:
+                g = Grid(g.x + ox, g.y + oy, g.pitch, g.score)
                 self.near[size] = g
-            log(f"scan {size} grid={g} hits={len(hits)} {time.perf_counter() - t:.2f}s")
-            self.scanned.emit((rect, g, hits, self._crop(img, g) if g else None))
+            log(f"scan {'click' if known else 'key'} {size} pitch={g.pitch if g else 0:.1f} hits={len(hits)} "
+                f"unknown={sum(x.unknown for x in hits)} grab={took:.2f}s total={time.perf_counter() - t:.2f}s")
+            self.scanned.emit((rect, g, hits, shot))
         except Exception as e:
             log(traceback.format_exc())
             self.failed.emit(f"อ่านจอไม่สำเร็จ: {e}")
@@ -209,6 +223,10 @@ class Main(QWidget):
         self.player.setup(self.cfg["volume"], self.cfg["sounds"])
         self.rows, self.view, self.tapped = [], None, None
         self.stats = Stats(DATA, log)
+        self.fails = self.smooth = 0                 # อ่านพลาดติดกัน / อ่านได้ดีติดกันกี่ครั้ง
+        self.stale = 0                               # ของยังเหมือนเดิมติดกันกี่ครั้ง
+        self.retry = False                           # รอบล่าสุดอ่านไม่ทัน คลิกถัดไปให้อ่านใหม่
+        self.clicked_at = 0
         self.counted = 0                             # เลขรอบล่าสุดที่จดสถิติแล้ว
 
         self.state = QLabel("กำลังเริ่ม")
@@ -224,10 +242,13 @@ class Main(QWidget):
             s.setValue(self.cfg[k])
             s.valueChanged.connect(self.save)
             return s
+        self.t0 = QDoubleSpinBox(decimals=1, minimum=0, maximum=9999, singleStep=1, suffix=" chaos")
+        self.t0.setValue(self.cfg["p0_chaos"])
+        self.t0.valueChanged.connect(self.save)
         self.t1, self.t2, self.t3 = spin("p1_div"), spin("p2_div"), spin("p3_div")
         self.auto = QCheckBox("สแกนให้หลังคลิกสุ่มใหม่ (คลิกหนึ่งครั้ง อ่านจอหนึ่งครั้ง)", checked=self.cfg["auto_reroll"])
-        self.wait = QDoubleSpinBox(decimals=1, minimum=.2, maximum=5, singleStep=.1, suffix=" วินาที")
-        self.wait.setValue(self.cfg["reroll_wait"])
+        self.wait = QDoubleSpinBox(decimals=2, minimum=.2, maximum=3, singleStep=.05, suffix=" วินาที")
+        self.wait.setValue(self.cfg["wait"])
         self.sec = QSpinBox(minimum=2, maximum=120, suffix=" วินาที", value=int(self.cfg["show_seconds"]))
         self.vol = QSpinBox(minimum=0, maximum=100, suffix=" %", value=int(self.cfg["volume"]))
         self.always = QLineEdit(", ".join(self.cfg["always_show"]))
@@ -265,9 +286,9 @@ class Main(QWidget):
                          ("แสดงค้างไว้", self.sec), ("เตือนเมื่อสุ่มครบ", self.lim),
                          self.maybe, self.alb, self.rec,
                          ("GitHub สำหรับอัปเดต", self.repo), self.b_old), "ทั่วไป")
-        tabs.addTab(page(("ขั้น 1 สีฟ้า ตั้งแต่", self.t1), ("ขั้น 2 สีเหลือง ตั้งแต่", self.t2),
-                         ("ขั้น 3 สีม่วง ตั้งแต่", self.t3),
-                         QLabel("เข็มขัด (ชมพู) และ Omen (ขาวแดง) เริ่มที่ราคาขั้น 1"),
+        tabs.addTab(page(("เขียว (ไม่มีเสียง) ตั้งแต่", self.t0), ("ฟ้า ตั้งแต่", self.t1),
+                         ("ม่วง ตั้งแต่", self.t2), ("ส้ม ตั้งแต่", self.t3),
+                         QLabel("เข็มขัด (ชมพู) และ Omen (ขาวแดง) เริ่มที่ราคาขั้นฟ้า"),
                          ("เตือนเสมอ (ชื่ออังกฤษ คั่นด้วย ,)", self.always), ("ไม่ต้องเตือน", self.ignore)), "เกณฑ์ราคา")
         tabs.addTab(self.sound_page(), "เสียง")
         tabs.addTab(self.stats_page(), "สถิติ")
@@ -569,9 +590,9 @@ class Main(QWidget):
         vol = self.vol.value()
         if vol != self.cfg["volume"]:
             self.player.setup(vol, self.cfg["sounds"])
-        self.cfg.update(hotkey=self.key.currentText(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
+        self.cfg.update(hotkey=self.key.currentText(), p0_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
                         show_maybe=self.maybe.isChecked(), deferred_sound=self.dsnd.isChecked(),
-                        auto_reroll=self.auto.isChecked(), reroll_wait=self.wait.value(),
+                        auto_reroll=self.auto.isChecked(), wait=round(self.wait.value(), 2),
                         always_show=names(self.always), ignore=names(self.ignore),
                         show_seconds=self.sec.value(), volume=vol,
                         sound=self.snd.isChecked(), stats=self.rec.isChecked(), album=self.alb.isChecked(),
@@ -628,7 +649,11 @@ class Main(QWidget):
                 self.tap.stop()
                 self.overlay.clear()                 # สุ่มใหม่แล้ว ผลเก่าใช้ไม่ได้
                 if self.cfg["auto_reroll"] and self.armed:
-                    self.after.start(int(self.cfg["reroll_wait"] * 1000))   # คลิกรัว = นับใหม่ อ่านแค่ครั้งสุดท้าย
+                    self.clicked_at, self.retry = time.perf_counter(), False
+                    self.after.start(int(self.cfg["wait"] * 1000))   # คลิกรัว = นับใหม่ อ่านแค่ครั้งสุดท้าย
+            elif clicked and self.retry and self.armed and self.cfg["auto_reroll"]:
+                self.retry = False                   # คลิกอื่นหลังอ่านไม่ทัน: อ่านใหม่หนึ่งครั้ง
+                self.after.start(120)
             elif clicked and self.rows and self.overlay.isVisible() and self.cfg["auto_reroll"]:
                 self.tapped = self.row_at_cursor()
                 if self.tapped and self.tapped["tier"] in (*GOOD, "check"):
@@ -681,20 +706,20 @@ class Main(QWidget):
         if out and lim and self.stats.count >= lim:
             out[0] += f" ครบงบ {lim} แล้ว"
         if not worth(self.rows):
-            out.append(f"ไม่มีของ {self.cfg['p1_div']:g} div ขึ้นไป")
+            out.append(f"ไม่มีของ {self.cfg['p0_chaos']:g}c ขึ้นไป")
         if odd:
             out.append(f"ไม่รู้จัก {odd} ชิ้น")
         return "   •   ".join(out)
 
     def disarm(self):
-        self.armed = False
+        self.armed = self.retry = False
         self.tap.stop()
         self.after.stop()
 
     def fire(self, auto=False):
         if self.busy:
             if auto:
-                self.after.start(100)
+                self.after.start(30)
             return
         rect, front = win.game_rect(self.cfg["window_title"])
         if not rect:
@@ -710,7 +735,8 @@ class Main(QWidget):
         self.asked = (auto, self.turn)
         self.overlay.clear()
         # รอให้กรอบของรอบก่อนหายจากจอก่อนจับภาพ
-        QTimer.singleShot(30 if self.hidden_ok else 80, lambda: self.work.scan(rect, self.matcher))
+        known = self.view[1] if auto and self.view and self.view[0] == rect else None
+        QTimer.singleShot(0 if self.hidden_ok else 80, lambda: self.work.scan(rect, self.matcher, known))
 
     def judge(self, hits):
         rows = rank(hits, self.db, self.cfg)
@@ -719,6 +745,26 @@ class Main(QWidget):
                 r["tier"] = "low"
         return rows
 
+    def learn(self, auto, same, changed):
+        """ปรับเวลารอหลังคลิกให้สั้นที่สุดที่ยังอ่านทัน"""
+        wait = self.cfg["wait"]
+        if same:
+            self.stale, self.smooth = self.stale + 1, 0
+            if self.stale >= 2:                      # ติดกันสองครั้ง น่าจะเร็วไปจริง
+                wait += .15
+        elif self.stale:
+            if changed:                              # อ่านใหม่แล้วของเปลี่ยน = รอบก่อนอ่านเร็วไปแน่นอน
+                self.cfg["wait_floor"] = max(self.cfg["wait_floor"], round(wait + .05, 2))
+                wait += .2
+            self.stale = 0
+        elif auto:
+            self.smooth += 1
+            if self.smooth >= 5:
+                self.smooth, wait = 0, wait - .05
+        wait = round(min(1.5, max(wait, self.cfg["wait_floor"], .3)), 2)
+        if wait != self.cfg["wait"]:
+            self.wait.setValue(wait)
+
     def on_scan(self, res):
         self.busy = False
         rect, g, hits, shot = res
@@ -726,23 +772,30 @@ class Main(QWidget):
         if turn != self.turn:                        # มีการสุ่มใหม่ระหว่างที่ยังคิดไม่เสร็จ
             return
         if not g:
-            self.disarm()
+            self.fails += 1
             self.last.setText("ครั้งล่าสุด: ไม่เจอหน้า Ritual บนจอ")
+            if not auto or self.fails >= 3:          # พลาดครั้งเดียวไม่เลิก ยังตามการสุ่มครั้งต่อไป
+                self.disarm()
+            else:
+                self.retry = True
             if not auto:
                 self.overlay.show_message("ไม่เจอหน้า Ritual", rect[0] + rect[2] / 2, rect[1] + 40)
             return
+        self.fails = 0
         rows = self.judge(hits)
         self.grid = (rect[0] + g.x, rect[1] + g.y, g.pitch)
         self.armed = True
         self.rows, self.view = rows, (rect, g)
-        sig = self.signature()
-        same, self.sig = auto and bool(sig) and sig == self.sig, sig
-        # คลิกแล้วของยังเหมือนเดิม แปลว่าอ่านเร็วไป ไม่อ่านซ้ำเอง บอกผู้ใช้แทน
-        if same and self.cfg["reroll_wait"] < 2:     # เรียนรู้เวลารอเอง รอบหน้าจะได้ไม่เร็วไปอีก
-            self.wait.setValue(min(2, round(self.cfg["reroll_wait"] + .2, 1)))
+        sig, before = self.signature(), self.sig
+        same, self.sig = auto and bool(sig) and sig == before, sig
+        self.learn(auto, same, sig != before)
         if not same:
             self.record(rows, shot)
-        note = f"ของยังเหมือนรอบก่อน กด {self.cfg['hotkey']} เช็คอีกที" if same else ""
+        # คลิกแล้วของยังเหมือนเดิม แปลว่าอ่านเร็วไป ไม่อ่านซ้ำเอง บอกผู้ใช้แทน
+        self.retry = same
+        note = f"ของยังเหมือนรอบก่อน กด {self.cfg['hotkey']} หรือคลิกช่องว่างเพื่ออ่านใหม่" if same else ""
+        if auto and self.clicked_at:
+            log(f"click to result {time.perf_counter() - self.clicked_at:.2f}s wait={self.cfg['wait']} same={same}")
         self.overlay.show_rows(rows, *self.grid, self.cfg["show_seconds"], note or self.note())
         self.last.setText("ครั้งล่าสุด: " + (note or summary(rows)))
         if self.cfg["sound"] and not same:
