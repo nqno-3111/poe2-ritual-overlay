@@ -23,5 +23,7 @@
   "roll_limit": 0,
   "update_repo": "",
   "wait": 0.6,
-  "wait_floor": 0.3
+  "wait_floor": 0.3,
+  "show_state": true,
+  "auto_update": false
 }

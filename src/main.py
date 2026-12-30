@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
 import updater
 import win
 from engine import Grid, Matcher, check_item, find_grid, scan, still_there
-from overlay_view import COLOR, GOOD, Overlay, paint, rank, sounds_for, summary, worth
+from overlay_view import COLOR, GOOD, Overlay, losing, paint, rank, sounds_for, summary, worth
 from prices import PriceDB
 from sounds import EVENTS, Player, import_file
 from stats import Stats
@@ -57,7 +57,7 @@ LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
 FAIL = DATA / "last_fail.jpg"
-VERSION = "3.6"
+VERSION = "3.7"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -240,12 +240,14 @@ class Main(QWidget):
         self.setMinimumWidth(430)
         self.cfg = load_config()
         self.db = self.matcher = None
-        self.busy = self.relaunch = False
+        self.busy = self.relaunch = self.quiet = False
+        self.booting = True
         self.since = 0                               # เริ่มอ่านจอเมื่อไร ใช้กันค้าง
         self.was_down = self.was_click = True
         self.armed = False                           # เปิดหน้า Ritual อยู่ (รู้จากการสแกนที่เจอครั้งล่าสุด)
         self.turn = 0                                # เลขรอบการสุ่ม ใช้ทิ้งผลที่มาช้ากว่าการสุ่มครั้งใหม่
         self.sig = None
+        self.last_told = set()
         self.grid = None
         self.overlay = Overlay()
         self.hidden_ok = win.WINDOWS and win.hide_from_capture(self.overlay.winId())
@@ -279,6 +281,7 @@ class Main(QWidget):
         self.auto = QCheckBox("สแกนให้หลังคลิกสุ่มใหม่ (คลิกหนึ่งครั้ง อ่านจอหนึ่งครั้ง)", checked=self.cfg["auto_reroll"])
         self.wait = QDoubleSpinBox(decimals=2, minimum=.2, maximum=3, singleStep=.05, suffix=" วินาที")
         self.wait.setValue(self.cfg["wait"])
+        self.st = QCheckBox("บอกว่าชิ้นไหนจะหาย ชิ้นไหนรอได้ และควรผ่อนอะไรก่อน", checked=self.cfg["show_state"])
         self.sec = QSpinBox(minimum=2, maximum=120, suffix=" วินาที", value=int(self.cfg["show_seconds"]))
         self.vol = QSpinBox(minimum=0, maximum=100, suffix=" %", value=int(self.cfg["volume"]))
         self.always = QLineEdit(", ".join(self.cfg["always_show"]))
@@ -307,6 +310,8 @@ class Main(QWidget):
         row.addWidget(self.b_up)
         self.repo = QLineEdit(self.cfg["update_repo"], placeholderText=REPO)
         self.repo.editingFinished.connect(self.save)
+        self.aup = QCheckBox("ติดตั้งเวอร์ชันใหม่ให้เองตอนเปิดโปรแกรม", checked=self.cfg["auto_update"])
+        self.aup.toggled.connect(self.save)
         self.b_rep = QPushButton("สร้างไฟล์แจ้งปัญหา")
         self.b_rep.clicked.connect(lambda: self.report())
         self.b_old = QPushButton("ย้อนกลับเวอร์ชันก่อน")
@@ -315,8 +320,8 @@ class Main(QWidget):
         tabs = QTabWidget()
         tabs.addTab(page(("ปุ่มสแกน", self.key), self.auto, ("รอหลังคลิกสุ่ม", self.wait),
                          ("แสดงค้างไว้", self.sec), ("เตือนเมื่อสุ่มครบ", self.lim),
-                         self.maybe, self.alb, self.rec,
-                         ("GitHub สำหรับอัปเดต", self.repo), self.b_old, self.b_rep), "ทั่วไป")
+                         self.st, self.maybe, self.alb, self.rec,
+                         ("GitHub สำหรับอัปเดต", self.repo), self.aup, self.b_old, self.b_rep), "ทั่วไป")
         tabs.addTab(page(("เขียว (ไม่มีเสียง) ตั้งแต่", self.t0), ("ฟ้า ตั้งแต่", self.t1),
                          ("ม่วง ตั้งแต่", self.t2), ("ส้ม ตั้งแต่", self.t3),
                          QLabel("เข็มขัด (ชมพู) และ Omen (ขาวแดง) เริ่มที่ราคาขั้นฟ้า"),
@@ -334,7 +339,7 @@ class Main(QWidget):
             w.editingFinished.connect(self.save)
         for w in (self.sec, self.vol, self.lim):
             w.valueChanged.connect(self.save)
-        for w in (self.maybe, self.snd, self.rec, self.alb):
+        for w in (self.st, self.maybe, self.snd, self.rec, self.alb):
             w.toggled.connect(self.save)
         self.b_ref.clicked.connect(lambda: self.reload(True))
         self.b_img.clicked.connect(self.try_file)
@@ -488,8 +493,17 @@ class Main(QWidget):
     def on_update(self, got, err, asked):
         self.b_up.setEnabled(True)
         if not asked:
+            first, self.booting = self.booting, False
             if got:
                 self.b_up.setText(f"อัปเดตเป็น {got[0]}")
+                if first and self.cfg["auto_update"]:        # เฉพาะตอนเพิ่งเปิด ไม่ปิดโปรแกรมใส่ระหว่างเล่น
+                    try:
+                        self.quiet = True
+                        self.b_up.setEnabled(False)
+                        self.last.setText(f"กำลังอัปเดตเป็น {got[0]} แล้วจะเปิดใหม่ให้เอง")
+                        self.work.prepare(updater.read_zip(got[1])[1], got[0])
+                    except updater.UpdateError as e:
+                        self.on_prepared(None, str(e))
             return
         if got:
             self.offer(got[1], got[2])
@@ -522,7 +536,10 @@ class Main(QWidget):
                 err = str(e)
         if err:
             self.last.setText("ไม่ได้อัปเดต ของเดิมยังใช้ได้ปกติ")
-            QMessageBox.warning(self, "อัปเดตโปรแกรม", f"ไม่ได้อัปเดต ของเดิมยังใช้ได้ปกติ\n{err}")
+            log(f"อัปเดตไม่สำเร็จ: {err}")
+            if not self.quiet:
+                QMessageBox.warning(self, "อัปเดตโปรแกรม", f"ไม่ได้อัปเดต ของเดิมยังใช้ได้ปกติ\n{err}")
+            self.quiet = False
             return
         self.relaunch = True
         self.close()
@@ -626,7 +643,7 @@ class Main(QWidget):
         if vol != self.cfg["volume"]:
             self.player.setup(vol, self.cfg["sounds"])
         self.cfg.update(hotkey=self.key.currentText(), p0_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
-                        show_maybe=self.maybe.isChecked(),
+                        show_maybe=self.maybe.isChecked(), show_state=self.st.isChecked(), auto_update=self.aup.isChecked(),
                         auto_reroll=self.auto.isChecked(), wait=round(self.wait.value(), 2),
                         always_show=names(self.always), ignore=names(self.ignore),
                         show_seconds=self.sec.value(), volume=vol,
@@ -731,7 +748,7 @@ class Main(QWidget):
                 self.after.start(120)
             elif clicked and self.rows and self.overlay.isVisible() and self.cfg["auto_reroll"]:
                 self.tapped = self.row_at_cursor()
-                if self.tapped and self.tapped["tier"] in (*GOOD, "check"):
+                if self.tapped and (self.tapped["tier"] in (*GOOD, "check") or self.tapped["hit"].state == "last"):
                     self.tap.start()
         if self.busy and time.monotonic() - self.since > 8:
             log("อ่านจอค้าง เริ่มตัวอ่านใหม่")
@@ -770,10 +787,10 @@ class Main(QWidget):
         if state == "gone":
             self.rows.remove(row)
         else:
-            row["hit"].deferred = state == "deferred"
+            row["hit"].state = state
         self.sig = self.signature()
         self.overlay.rows = self.rows
-        self.overlay.refresh()
+        self.overlay.refresh(self.note())
         self.last.setText("ครั้งล่าสุด: " + summary(self.rows))
 
     def signature(self):
@@ -790,7 +807,17 @@ class Main(QWidget):
         if odd:
             out.append(f"ไม่รู้จัก {odd} ชิ้น")
         out.append(f"v{VERSION}")                    # เห็นในเกมเลยว่ากรอบนี้มาจากเวอร์ชันไหน
-        return "   •   ".join(out)
+        line = "   •   ".join(out)
+        if not self.cfg["show_state"]:
+            return line
+        go = losing(self.rows)
+        wait = sum(r["hit"].state == "kept" and r["tier"] in GOOD for r in self.rows)
+        first = "   ›   ".join(f"{n}. {r['name']} {r['label']}" + (" (สุดท้าย!)" if r["hit"].state == "last" else "")
+                               for n, r in enumerate(go[:4], 1))
+        if len(go) > 4:
+            first += f"   +{len(go) - 4}"
+        head = f"ผ่อนก่อน  {first}" if go else "ไม่มีของแพงที่จะหายรอบนี้"
+        return head + (f"   |   รอได้ {wait} ชิ้น" if wait else "") + "\n" + line
 
     def disarm(self):
         self.armed = self.retry = False
@@ -880,10 +907,14 @@ class Main(QWidget):
         note = f"ของยังเหมือนรอบก่อน กด {self.cfg['hotkey']} หรือคลิกช่องว่างเพื่ออ่านใหม่" if same else ""
         if auto and self.clicked_at:
             log(f"click to result {time.perf_counter() - self.clicked_at:.2f}s wait={self.cfg['wait']} same={same}")
-        self.overlay.show_rows(rows, *self.grid, self.cfg["show_seconds"], note or self.note())
+        self.overlay.show_rows(rows, *self.grid, self.cfg["show_seconds"], note or self.note(), self.cfg["show_state"])
         self.last.setText("ครั้งล่าสุด: " + (note or summary(rows)))
         if self.cfg["sound"] and not same:
-            self.player.play(sounds_for(rows))
+            # เตือนโอกาสสุดท้ายครั้งเดียวต่อชิ้น ไม่ดังซ้ำทุกครั้งที่สุ่ม
+            last = {tuple(r["hit"].names) for r in rows if r["hit"].state == "last" and r["tier"] in GOOD}
+            alert = ["last"] if self.cfg["show_state"] and last - self.last_told else []
+            self.last_told = last
+            self.player.play(alert + sounds_for(rows))
 
     # ---------- ทดลองกับไฟล์ ----------
     def try_file(self):

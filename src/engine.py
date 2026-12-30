@@ -32,7 +32,11 @@ class Hit:
     score: float
     names: list = field(default_factory=list)   # ตัวที่ใช่ที่สุดอยู่หน้า ตัวที่แยกจากกันไม่ออกตามหลัง
     unknown: bool = False
-    deferred: bool = False                      # จองไว้แล้ว (กรอบทองพร้อมตรามุมขวาล่าง)
+    state: str = "new"                          # new, kept, last, done ดู defer_state
+
+    @property
+    def deferred(self):
+        return self.state != "new"
 
 
 # ---------- หาตาราง ----------
@@ -300,26 +304,44 @@ def occupied(img, grid, small):
     return occ, gray
 
 
-def _deferred(cell):
-    """ของที่กดจองไว้มีกรอบสีทอง (หรือแดงถ้าบรรณาการไม่พอ) ครบสี่ด้าน กับตราทองมุมขวาล่าง"""
-    hsv = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV).astype(int)
-    gold = (hsv[..., 0] >= 12) & (hsv[..., 0] <= 32) & (hsv[..., 1] > 90) & (hsv[..., 2] > 70)
-    red = ((hsv[..., 0] <= 6) | (hsv[..., 0] >= 174)) & (hsv[..., 1] > 120) & (hsv[..., 2] > 50)
-    side = 0
-    for m in (gold, red):
-        n = [m[:4].max(0).mean(), m[-4:].max(0).mean(), m[:, :4].max(1).mean(), m[:, -4:].max(1).mean()]
-        side = max(side, sorted(n)[1])       # ยอมให้ด้านหนึ่งโดนบัง
-    return bool(side > .6 and gold[-13:-2, -13:-2].mean() > .2)
+def defer_state(img, grid, hit):
+    """สถานะการผ่อน อ่านจากกรอบที่เกมวาดรอบไอเทม
+    new  ไม่มีกรอบ: ของใหม่ ไม่ซื้อหรือผ่อนก่อนสุ่มใหม่/ออกแมพ = หาย
+    kept กรอบทอง: เคยผ่อนแล้วกลับมา ยังไม่หายรอบนี้
+    last กรอบแดง: เคยผ่อนแล้ว แต่เป็นโอกาสสุดท้าย ไม่ผ่อนซ้ำ = หาย
+    done กรอบเทา ภาพซีด: ผ่อนไปแล้วในรอบนี้"""
+    n = 64
+    x, y, w, h = grid.rect(hit.col, hit.row, hit.w, hit.h)
+    cut = img[max(0, round(y)):round(y + h), max(0, round(x)):round(x + w)]
+    if min(cut.shape[:2]) < 8:
+        return "new"
+    q = cv2.resize(cut, (hit.w * n, hit.h * n), interpolation=cv2.INTER_AREA if grid.pitch > n else cv2.INTER_LINEAR)
+    q = q.astype(np.int16)
+    t = q.transpose(1, 0, 2)
+    seen = {"kept": 0, "last": 0, "done": 0}
+    # กรอบเป็นเส้นตรงยาวสีเดียวทั้งด้าน จึงดูค่ากลางของทั้งเส้น จุดสีที่กระจายอยู่ในตัวไอเทมจะไม่มีผล
+    for side in (q[:, 18:], q[::-1, :-22], t[:, 18:], t[::-1, :-22]):       # เว้นมุมที่มีเลขจำนวนกับตรา
+        rows = np.median(side[1:8], axis=1)
+        for name, test in _FRAME.items():
+            if any(test(*row) for row in rows):
+                seen[name] += 1
+                break
+    name = max(seen, key=seen.get)
+    return name if seen[name] >= 3 else "new"            # ยอมให้ด้านหนึ่งโดนบัง
+
+
+# สีของเส้นกรอบ ดูเป็นสัดส่วน จะได้ไม่ขึ้นกับความสว่างจอ
+_FRAME = {
+    "last": lambda b, g, r: r >= 42 and g <= .38 * r and b <= .38 * r,
+    "kept": lambda b, g, r: r >= 42 and .45 * r <= g <= 1.1 * r and b <= .68 * g,
+    "done": lambda b, g, r: min(b, g, r) >= 40 and abs(g - r) <= .12 * g and .95 * g <= b <= 1.5 * g,
+}
 
 
 def check_item(img, grid, hit):
-    """ดูช่องเดียวที่เพิ่งคลิก: "deferred" ผ่อนแล้ว, "open" ยังไม่ผ่อน, "gone" ของหายไป (ซื้อแล้ว)"""
-    x, y, w, h = grid.rect(hit.col, hit.row, hit.w, hit.h)
-    cut = img[max(0, round(y)):round(y + h), max(0, round(x)):round(x + w)]
-    if _deferred(cv2.resize(cut, (hit.w * S, hit.h * S), interpolation=cv2.INTER_AREA)):
-        return "deferred"
+    """ดูช่องเดียวที่เพิ่งคลิก: คืนสถานะการผ่อน หรือ "gone" ถ้าของหายไป (ซื้อแล้ว)"""
     like = _look(img, grid)[0][hit.row:hit.row + hit.h, hit.col:hit.col + hit.w]
-    return "gone" if like.min() > .5 else "open"
+    return "gone" if like.min() > .5 else defer_state(img, grid, hit)
 
 
 def _red_ground(big, pad):
@@ -352,7 +374,6 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
     src = cv2.blur(img, (f, f)) if f > 1 else img
     big = cv2.warpAffine(src, A, (COLS * S + 2 * pad, ROWS * S + 2 * pad), flags=cv2.INTER_LINEAR)
     occ, gry = occupied(img, grid, big[pad:-pad, pad:-pad])
-    raw = big.copy()
     big[_red_ground(big, pad)] = BG       # พื้นแดง (ใช้ไม่ได้) → น้ำเงิน จะได้เทียบกับชุดเดียวกัน
     fl = _soft(big).astype(np.float32) / 255
     cands = []
@@ -402,8 +423,6 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
             continue
         used[sl] = True
         out.append(x)
-    for x in out:
-        x.deferred = _deferred(raw[pad + x.row * S:pad + (x.row + x.h) * S, pad + x.col * S:pad + (x.col + x.w) * S])
     # ช่องที่มีของแต่ไม่รู้จัก
     n, lab, st, _ = cv2.connectedComponentsWithStats((occ & ~used).astype(np.uint8), connectivity=4)
     for i in range(1, n):
@@ -412,5 +431,7 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
             out.append(Hit(int(c), int(r), int(w), int(h), 0.0, [], True))
         else:
             out += [Hit(int(cc), int(rr), 1, 1, 0.0, [], True) for rr, cc in np.argwhere(lab == i)]
+    for x in out:
+        x.state = defer_state(img, grid, x)
     out.sort(key=lambda x: (x.row, x.col))
     return out

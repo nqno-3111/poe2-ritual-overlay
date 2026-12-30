@@ -14,7 +14,7 @@ from engine import COLS, ROWS
 COLOR = {"p0": QColor(88, 214, 104), "p1": QColor(52, 172, 255), "p2": QColor(178, 84, 255),
          "p3": QColor(255, 140, 20), "omen": QColor(240, 20, 34), "belt": QColor(255, 64, 196),
          "check": QColor(255, 255, 255), "low": QColor(120, 120, 126), "unknown": QColor(120, 120, 126)}
-MX, MT, MB = .6, .6, .8            # ขอบเผื่อรอบตาราง หน่วยเป็นช่อง
+MX, MT, MB = .6, .6, 1.1            # ขอบเผื่อรอบตาราง หน่วยเป็นช่อง
 GOOD = ("belt", "omen", "p0", "p1", "p2", "p3")
 PULSE = ("belt", "p3")
 
@@ -68,6 +68,13 @@ def worth(rows):
     return sorted((r for r in rows if r["tier"] in GOOD), key=lambda r: (r["tier"] != "belt", -r["v"]))
 
 
+def losing(rows):
+    """ของที่จะหายถ้าไม่ผ่อนหรือซื้อก่อนสุ่มใหม่หรือออกแมพ เรียงจากแพงสุด = ลำดับที่ควรใช้แต้มก่อน"""
+    return sorted((r for r in rows if r["v"] is not None and
+                   (r["hit"].state == "last" or r["hit"].state == "new" and r["tier"] in GOOD)),
+                  key=lambda r: -r["v"])
+
+
 def sounds_for(rows):
     """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น ขั้น p0 มีแต่สี ไม่มีเสียง
     ของที่ค้างข้ามรอบ (กรอบทองของเกม) ไม่ร้องซ้ำ จะได้รู้ว่าเสียงดังเพราะของใหม่"""
@@ -85,9 +92,10 @@ def _alpha(c, a):
     return c
 
 
-def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
+def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note="", state=True):
     """ไฮไลต์เฉพาะของที่ถึงเกณฑ์ ชิ้นอื่นไม่แตะเลย
-    วาดโดยให้ (0,0) เป็นมุมซ้ายบนของตาราง หน่วยเป็นพิกเซลจอจริง  note = ข้อความจางใต้ตาราง"""
+    วาดโดยให้ (0,0) เป็นมุมซ้ายบนของตาราง หน่วยเป็นพิกเซลจอจริง  note = ข้อความใต้ตาราง ขึ้นบรรทัดใหม่ได้
+    state = ป้ายมุมขวาบนว่าชิ้นนั้นจะหายหรือรอได้"""
     p.setRenderHint(QPainter.Antialiasing)
     p.setRenderHint(QPainter.TextAntialiasing)
 
@@ -148,8 +156,29 @@ def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
         size = pitch * .215
         faint(QRectF(b.left() + pitch * .06, b.bottom() - size * 1.65, b.width() - pitch * .12, size * 1.4),
               r["label"], size, 235)
-    if note:
-        faint(QRectF(pitch, ROWS * pitch + pitch * .15, (COLS - 2) * pitch, pitch * .5), note, pitch * .24, 170)
+    for r in rows if state else ():
+        h = r["hit"]
+        # โอกาสสุดท้ายบอกทุกราคา เพราะเสียแต้มผ่อนไปแล้ว ที่เหลือบอกเฉพาะชิ้นที่มีกรอบสี
+        if h.state != "last" and r["tier"] not in order:
+            continue
+        txt, back, ink = {"last": ("สุดท้าย!", QColor(225, 18, 30), QColor(255, 255, 255)),
+                          "new": ("หาย", QColor(255, 196, 60), QColor(28, 18, 0)),
+                          "kept": ("รอได้", QColor(20, 24, 32, 225), QColor(190, 200, 214)),
+                          "done": ("ผ่อนแล้ว", QColor(20, 24, 32, 225), QColor(120, 226, 140))}[h.state]
+        size = pitch * (.19 if h.state in ("last", "new") else .165)
+        f = text_font(size)
+        w = QFontMetricsF(f).horizontalAdvance(txt) + size * .6
+        b = QRectF((h.col + h.w) * pitch - w - pitch * .05, h.row * pitch + pitch * .05, w, size * 1.45)
+        p.setPen(Qt.NoPen)
+        p.setBrush(back)
+        p.drawRoundedRect(b, size * .2, size * .2)
+        p.setFont(f)
+        p.setPen(ink)
+        p.drawText(b, Qt.AlignCenter, txt)
+    for n, line in enumerate(note.split("\n") if note else ()):
+        big = n == 0 and "\n" in note
+        faint(QRectF(pitch * .4, ROWS * pitch + pitch * (.12 + .42 * n), (COLS - .8) * pitch, pitch * .42), line,
+              pitch * (.27 if big else .21), 240 if big else 170)
 
 
 class Overlay(QWidget):
@@ -181,8 +210,8 @@ class Overlay(QWidget):
         self.shift = ((lx - gx) * d, (ly - gy) * d)
         self.setGeometry(gx, gy, math.ceil(w / d) + 1, math.ceil(h / d) + 1)
 
-    def show_rows(self, rows, gx, gy, pitch, seconds, note=""):
-        self.rows, self.pitch, self.msg, self.note = rows, pitch, "", note
+    def show_rows(self, rows, gx, gy, pitch, seconds, note="", state=True):
+        self.rows, self.pitch, self.msg, self.note, self.state = rows, pitch, "", note, state
         self._place(gx - MX * pitch, gy - MT * pitch, (COLS + 2 * MX) * pitch, (ROWS + MT + MB) * pitch)
         self.t0 = time.time()
         big = any(r["tier"] in PULSE for r in rows)
@@ -192,8 +221,9 @@ class Overlay(QWidget):
         self.raise_()
         self.update()
 
-    def refresh(self):
-        """ของบางชิ้นถูกซื้อไปแล้ว วาดใหม่ที่เดิมและต่อเวลาแสดง"""
+    def refresh(self, note):
+        """ของบางชิ้นเพิ่งถูกผ่อนหรือซื้อไป วาดใหม่ที่เดิมและต่อเวลาแสดง"""
+        self.note = note
         self.off.start()
         self.show()
         self.raise_()
@@ -231,5 +261,5 @@ class Overlay(QWidget):
             p.drawText(r, Qt.AlignCenter, self.msg)
         elif self.rows:
             p.translate(MX * self.pitch, MT * self.pitch)
-            paint(p, self.rows, self.pitch, time.time() - self.t0, note=self.note)
+            paint(p, self.rows, self.pitch, time.time() - self.t0, note=self.note, state=self.state)
         p.end()
