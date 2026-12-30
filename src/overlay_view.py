@@ -1,0 +1,225 @@
+"""วาดกรอบ ราคา และแถบสรุป ทับหน้า Ritual"""
+import math
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QPainter,
+                           QPainterPath, QPen)
+from PySide6.QtWidgets import QWidget
+
+from engine import COLS, ROWS
+
+# belt = เข็มขัด unique, omen = omen ทุกตัว, p1-p3 = ของอื่นตามขั้นราคา, check = รูปซ้ำ อาจถึงเกณฑ์
+COLOR = {"belt": QColor(255, 64, 196), "omen": QColor(235, 22, 34), "p1": QColor(60, 190, 255),
+         "p2": QColor(255, 214, 40), "p3": QColor(166, 92, 255), "check": QColor(255, 255, 255),
+         "low": QColor(120, 120, 126), "unknown": QColor(120, 120, 126)}
+MX, MT, MB = .6, .6, .8            # ขอบเผื่อรอบตาราง หน่วยเป็นช่อง
+GOOD = ("belt", "omen", "p1", "p2", "p3")
+PULSE = ("belt", "p3")
+
+
+def rank(hits, db, cfg):
+    """จับคู่ Hit กับราคา แล้วตัดสินระดับ"""
+    always = {n.strip().lower() for n in cfg["always_show"] if n.strip()}
+    ignore = {n.strip().lower() for n in cfg["ignore"] if n.strip()}
+    own = {n.strip().lower(): f for n, f in cfg["item_sounds"] if n.strip()}
+
+    def level(v):
+        return next((t for t in ("p3", "p2", "p1") if v >= cfg[t + "_div"]), "low")
+    out = []
+    for h in hits:
+        its = [db.by_name[n] for n in h.names if n in db.by_name]
+        if not its:
+            out.append({"hit": h, "tier": "unknown", "v": None, "name": "", "label": "", "omen": False, "own": None})
+            continue
+        its.sort(key=lambda i: i["v"])
+        main = its[0]
+        lo, hi = min(i["lo"] for i in its), max(i["hi"] for i in its)
+        if len(its) == 1 and main["hi"] == main["lo"]:
+            lo = hi = main["v"]
+        names = {i["name"].lower() for i in its}
+        tier = level(hi)
+        mine = next((own[n] for n in names if n in own), None)
+        if names & always:
+            tier = "p3"
+        elif level(lo) != tier:                      # เช่น Chaos Orb กับ Perfect Chaos Orb ใช้รูปเดียวกัน
+            tier = "check" if level(lo) == "low" else level(lo)
+        if mine and tier in ("low", "check"):
+            tier = "p1"
+        omen = main["name"].startswith("Omen of")
+        if tier in ("p1", "p2", "p3"):               # ถึงเกณฑ์แล้ว ค่อยแยกหมวดที่มีสีของตัวเอง
+            tier = "omen" if omen else "belt" if main["unique"] and (h.w, h.h) == (2, 1) else tier
+        if names <= ignore:
+            tier = "low"
+        wide = hi > lo * 1.5
+        label = f"{db.fmt(lo)}–{db.fmt(hi)}" if wide else ("~" if main["thin"] else "") + db.fmt(hi)
+        out.append({"hit": h, "tier": tier, "v": lo if wide else hi, "name": main["name"], "label": label,
+                    "omen": omen, "own": mine})
+    return out
+
+
+def worth(rows):
+    """ของที่ถึงเกณฑ์ เรียงจากแพงสุด"""
+    return sorted((r for r in rows if r["tier"] in GOOD), key=lambda r: (r["tier"] != "belt", -r["v"]))
+
+
+def sounds_for(rows, deferred=False):
+    """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น  deferred = ให้ของที่ผ่อนไว้ร้องด้วย"""
+    good = [r for r in worth(rows) if deferred or not r["hit"].deferred]
+    return [r["own"] or r["tier"] for r in good[:4]]
+
+
+def summary(rows):
+    return "  •  ".join(f"{r['name']} {r['label']}" for r in worth(rows)) or "ไม่มีของถึงเกณฑ์"
+
+
+def _alpha(c, a):
+    c = QColor(c)
+    c.setAlpha(max(0, min(255, int(a))))
+    return c
+
+
+def paint(p, rows, pitch, phase=0.0, font="Leelawadee UI", note=""):
+    """ไฮไลต์เฉพาะของที่ถึงเกณฑ์ ชิ้นอื่นไม่แตะเลย
+    วาดโดยให้ (0,0) เป็นมุมซ้ายบนของตาราง หน่วยเป็นพิกเซลจอจริง  note = ข้อความจางใต้ตาราง"""
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.TextAntialiasing)
+
+    def text_font(size):
+        f = QFont(font)
+        f.setPixelSize(max(9, int(round(size))))
+        f.setBold(True)
+        return f
+
+    def faint(r, txt, size, alpha, ink=QColor(255, 255, 255), edge=QColor(0, 0, 0)):
+        while QFontMetricsF(text_font(size)).horizontalAdvance(txt) > r.width() and size > pitch * .11:
+            size *= .95
+        p.setFont(text_font(size))
+        d = max(1.0, pitch * .012)
+        p.setPen(_alpha(edge, alpha))
+        for dx, dy in ((d, d), (-d, d), (d, -d), (-d, -d)):
+            p.drawText(r.translated(dx, dy), Qt.AlignCenter, txt)
+        p.setPen(_alpha(ink, alpha))
+        p.drawText(r, Qt.AlignCenter, txt)
+
+    def glow(b, col, reach, power):
+        """แสงฟุ้งนอกกรอบ จางออกแบบนุ่ม"""
+        out = QPainterPath()
+        out.addRect(b.adjusted(-reach * 1.5, -reach * 1.5, reach * 1.5, reach * 1.5))
+        out.addRect(b)
+        p.save()
+        p.setClipPath(out)
+        p.setBrush(Qt.NoBrush)
+        n = 14
+        for i in range(n, 0, -1):
+            pen = QPen(_alpha(col, power * (1 - i / (n + 1)) ** 1.6), 2 * reach * i / n)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawRect(b)
+        p.restore()
+
+    order = {t: n for n, t in enumerate(("check", "p1", "p2", "omen", "p3", "belt"))}
+    for r in sorted((r for r in rows if r["tier"] in order), key=lambda r: order[r["tier"]]):
+        h, t, col = r["hit"], r["tier"], QColor(COLOR[r["tier"]])
+        g = pitch * .035
+        b = QRectF(h.col * pitch + g, h.row * pitch + g, h.w * pitch - 2 * g, h.h * pitch - 2 * g)
+        if t in GOOD:
+            beat = .5 + .5 * math.sin(phase * 4) if t in PULSE else .5
+            glow(b, col, pitch * (.42 if t in PULSE else .3), 34 + 26 * beat)
+            p.fillRect(b, QColor(255, 255, 255, 105) if t == "omen" else _alpha(col, 54))      # ย้อมสีทั้งช่อง
+        pen = QPen(col, max(2.0, pitch * (.02 if t == "check" else .06)))
+        pen.setJoinStyle(Qt.MiterJoin)
+        if t == "check":
+            pen.setDashPattern([4, 4])
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(b)
+        if t == "omen":                                  # ขาวแดงแบบป้าย divine: กรอบแดง เส้นในขาว
+            i = pitch * .055
+            p.setPen(QPen(QColor(255, 255, 255), max(1.5, pitch * .035)))
+            p.drawRect(b.adjusted(i, i, -i, -i))
+        size = pitch * .2
+        faint(QRectF(b.left() + pitch * .05, b.bottom() - size * 1.6, b.width() - pitch * .1, size * 1.4),
+              r["label"], size, *((225, QColor(200, 0, 14), QColor(255, 255, 255)) if t == "omen" else (185,)))
+    if note:
+        faint(QRectF(pitch, ROWS * pitch + pitch * .15, (COLS - 2) * pitch, pitch * .5), note, pitch * .24, 170)
+
+
+class Overlay(QWidget):
+    """หน้าต่างโปร่งใส คลิกทะลุ ไม่แย่งโฟกัสเกม"""
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.rows, self.pitch, self.msg, self.note = [], 0, "", ""
+        self.t0 = 0
+        self.anim = QTimer(self, interval=50, timeout=self.update)
+        self.off = QTimer(self, singleShot=True, timeout=self.clear)
+
+    def _place(self, x, y, w, h):
+        """พิกเซลจอจริง → พิกัด Qt (รองรับ Windows scaling และหลายจอ)"""
+        from PySide6.QtGui import QGuiApplication
+        best = QGuiApplication.primaryScreen()
+        for s in QGuiApplication.screens():
+            o, d = s.geometry(), s.devicePixelRatio()
+            if QRectF(o.x(), o.y(), o.width() * d, o.height() * d).contains(QPointF(x + w / 2, y + h / 2)):
+                best = s
+        o, d = best.geometry(), best.devicePixelRatio()
+        self.scale = d
+        lx, ly = o.x() + (x - o.x()) / d, o.y() + (y - o.y()) / d
+        gx, gy = math.floor(lx), math.floor(ly)
+        self.shift = ((lx - gx) * d, (ly - gy) * d)
+        self.setGeometry(gx, gy, math.ceil(w / d) + 1, math.ceil(h / d) + 1)
+
+    def show_rows(self, rows, gx, gy, pitch, seconds, note=""):
+        self.rows, self.pitch, self.msg, self.note = rows, pitch, "", note
+        self._place(gx - MX * pitch, gy - MT * pitch, (COLS + 2 * MX) * pitch, (ROWS + MT + MB) * pitch)
+        self.t0 = time.time()
+        big = any(r["tier"] in PULSE for r in rows)
+        self.anim.start() if big else self.anim.stop()
+        self.off.start(int(seconds * 1000))
+        self.show()
+        self.update()
+
+    def refresh(self):
+        """ของบางชิ้นถูกซื้อไปแล้ว วาดใหม่ที่เดิมและต่อเวลาแสดง"""
+        self.off.start()
+        self.show()
+        self.update()
+
+    def show_message(self, txt, cx, y, seconds=1.8):
+        self.rows, self.msg = [], txt
+        self.anim.stop()
+        self._place(cx - 420, y, 840, 80)
+        self.off.start(int(seconds * 1000))
+        self.show()
+        self.update()
+
+    def clear(self):
+        self.anim.stop()
+        self.rows, self.msg = [], ""
+        self.hide()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.scale(1 / self.scale, 1 / self.scale)
+        p.translate(*self.shift)
+        if self.msg:
+            p.setRenderHint(QPainter.Antialiasing)
+            f = QFont("Leelawadee UI")
+            f.setPixelSize(28)
+            p.setFont(f)
+            w = QFontMetricsF(f).horizontalAdvance(self.msg) + 50
+            r = QRectF(420 - w / 2, 10, w, 56)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(8, 8, 14, 230))
+            p.drawRoundedRect(r, 10, 10)
+            p.setPen(QColor(235, 235, 235))
+            p.drawText(r, Qt.AlignCenter, self.msg)
+        elif self.rows:
+            p.translate(MX * self.pitch, MT * self.pitch)
+            paint(p, self.rows, self.pitch, time.time() - self.t0, note=self.note)
+        p.end()

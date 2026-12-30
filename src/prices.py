@@ -1,0 +1,204 @@
+"""ราคาและไอคอนจาก poe.ninja เก็บไว้ในเครื่อง ดึงใหม่ไม่เกินชั่วโมงละครั้ง"""
+import base64
+import hashlib
+import json
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+API = "https://poe.ninja/poe2/api/economy"
+UA = "poe2-ritual-overlay/1.0 (personal use, hourly refresh)"
+ICON_HOSTS = ("assets.poe.ninja", "web.poecdn.com", "poe.ninja")
+MAX_AGE = 3600
+EXCHANGE = ["Ritual", "Idols", "Currency", "Fragments", "Abyss", "Breach", "Delirium",
+            "Essences", "SoulCores", "Runes", "Expedition"]
+UNIQUES = ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks",
+           "UniqueCharms", "UniqueJewels", "UniqueTablets"]
+
+
+def _get(url, limit=30_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read(limit)
+
+
+def _api(path, **q):
+    return json.loads(_get(f"{API}{path}" + ("?" + urllib.parse.urlencode(q) if q else "")))
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _icon_ok(url):
+    u = urllib.parse.urlparse(url or "")
+    return u.scheme == "https" and u.hostname in ICON_HOSTS
+
+
+def icon_cells(url):
+    """ลิงก์ไอคอน unique ของ poecdn ฝังขนาด w,h (จำนวนช่อง) ไว้ใน base64"""
+    try:
+        seg = url.split("/image/")[1].split("/")[0]
+        meta = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))[2]
+        w, h = int(meta.get("w", 1)), int(meta.get("h", 1))
+        return (w, h) if 1 <= w <= 4 and 1 <= h <= 4 else (1, 1)
+    except Exception:
+        return 1, 1
+
+
+def parse_exchange(d):
+    meta = {i["id"]: i for i in d.get("items", [])}
+    for ln in d.get("lines", []):
+        it, v = meta.get(ln.get("id")), _num(ln.get("primaryValue"))
+        if not it or v is None:
+            continue
+        url = it.get("image") or it.get("icon") or ""
+        if url.startswith("/"):
+            url = "https://web.poecdn.com" + url
+        vol = _num(ln.get("volumePrimaryValue"))
+        yield {"name": it.get("name", ln["id"]), "v": v, "lo": v, "hi": v, "icon": url, "w": 1, "h": 1,
+               "unique": False, "thin": vol is not None and v >= .5 and vol < 2 * v}
+
+
+def parse_uniques(d):
+    groups = {}
+    for ln in d.get("lines", []):
+        if ln.get("icon") and _num(ln.get("primaryValue")) is not None:
+            groups.setdefault(ln["icon"], []).append(ln)
+    for url, lines in groups.items():
+        pool = [x for x in lines if not x.get("corrupted")] or lines
+        # รูปเดียวกันอาจมีหลายฐาน เช่น Runemastered ซึ่งแพงกว่ามาก ใช้ตัวที่คนขายเยอะสุดเป็นหลัก
+        main = max(pool, key=lambda x: _num(x.get("listingCount")) or 0)
+        same = main.get("name")
+        vals = [_num(x["primaryValue"]) for x in pool if x.get("name") != same] + [_num(main["primaryValue"])]
+        w, h = icon_cells(url)
+        yield {"name": same or "?", "v": _num(main["primaryValue"]), "lo": min(vals), "hi": max(vals),
+               "icon": url, "w": w, "h": h, "unique": True, "thin": (_num(main.get("listingCount")) or 0) < 5}
+
+
+class PriceDB:
+    def __init__(self, folder):
+        self.dir = Path(folder)
+        self.icons = self.dir / "icons"
+        self.icons.mkdir(parents=True, exist_ok=True)
+        self.file = self.dir / "prices.json"
+        self.data = {"ts": 0, "league": "", "ex": 0, "chaos": 0, "items": []}
+        self.by_name = {}
+
+    # ---------- โหลด ----------
+    def load(self, league="auto", force=False, log=print):
+        try:
+            self._use(json.loads(self.file.read_text("utf-8")))
+        except Exception:
+            pass
+        fresh = time.time() - self.data["ts"] < MAX_AGE and league in ("auto", self.data["league"])
+        if fresh and not force:
+            return "cache"
+        try:
+            d = self._download(league, log)
+        except Exception as e:
+            if self.data["items"]:
+                log(f"ต่อ poe.ninja ไม่ได้ ใช้ราคาเดิมไปก่อน ({e})")
+                return "old"
+            raise
+        self.file.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
+        self._use(d)
+        self._get_icons(log)
+        return "new"
+
+    def _use(self, d):
+        self.data = d
+        self.by_name = {i["name"]: i for i in d["items"]}
+
+    def _download(self, league, log):
+        if league == "auto":
+            league = _api("/leagues")[0]["id"]           # ตัวแรกคือลีกปัจจุบัน
+        items, core, failed = [], {}, []
+        jobs = [(t, "/exchange/current/overview", parse_exchange) for t in EXCHANGE] + \
+               [(t, "/stash/current/item/overview", parse_uniques) for t in UNIQUES]
+        for n, (t, path, parse) in enumerate(jobs, 1):
+            log(f"กำลังดึงราคา {n}/{len(jobs)}: {t}")
+            try:
+                d = _api(path, league=league, type=t)
+                c = d.get("core") or {}
+                k = 1.0
+                if c.get("primary", "divine") != "divine":   # แปลงทุกอย่างเป็น divine
+                    k = _num((c.get("rates") or {}).get("divine")) or 0
+                if not k:
+                    raise ValueError("no divine rate")
+                got = list(parse(d))
+                for g in got:
+                    for f in ("v", "lo", "hi"):
+                        g[f] *= k
+                items += got
+                if not core and k == 1.0:
+                    core = c
+            except Exception as e:
+                failed.append(t)
+                log(f"ข้าม {t}: {e}")
+            time.sleep(.4)
+        if not items:
+            raise RuntimeError("poe.ninja ไม่ส่งราคากลับมา")
+        r = core.get("rates") or {}
+        return {"ts": time.time(), "league": league, "ex": _num(r.get("exalted")) or 0,
+                "chaos": _num(r.get("chaos")) or 0, "items": items, "failed": failed}
+
+    # ---------- ไอคอน ----------
+    def icon_path(self, url):
+        return self.icons / (hashlib.md5(url.encode()).hexdigest() + ".img")
+
+    def _get_icons(self, log):
+        todo = sorted({i["icon"] for i in self.data["items"]
+                       if _icon_ok(i["icon"]) and not self.icon_path(i["icon"]).exists()})
+        done = [0]
+
+        def one(url):
+            try:
+                b = _get(url, 2_000_000)
+                if b[:4] in (b"RIFF", b"\x89PNG"):
+                    self.icon_path(url).write_bytes(b)
+            except Exception:
+                pass
+            done[0] += 1
+            if done[0] % 20 == 0 or done[0] == len(todo):
+                log(f"กำลังโหลดไอคอน {done[0]}/{len(todo)} (ครั้งแรกครั้งเดียว)")
+            time.sleep(.05)
+        if todo:
+            with ThreadPoolExecutor(4) as ex:
+                list(ex.map(one, todo))
+
+    def references(self):
+        """รายการสำหรับ Matcher อ่านไฟล์แบบที่รองรับชื่อโฟลเดอร์ภาษาไทย"""
+        out, seen = [], set()
+        for i in self.data["items"]:
+            p = self.icon_path(i["icon"])
+            if i["name"] in seen or not p.exists():
+                continue
+            im = cv2.imdecode(np.frombuffer(p.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+            if im is None or im.ndim != 3:
+                continue
+            if im.shape[2] == 3:
+                im = cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)
+            seen.add(i["name"])
+            out.append({"name": i["name"], "w": i["w"], "h": i["h"], "unique": i["unique"], "image": im})
+        return out
+
+    # ---------- แสดงราคา ----------
+    def fmt(self, v):
+        if v >= 1:
+            return f"{v:.0f} div" if v >= 20 else f"{v:.1f} div"
+        c = v * self.data["chaos"]
+        if c >= 1:
+            return f"{c:.0f}c" if c >= 10 else f"{c:.1f}c"
+        ex = v * self.data["ex"]
+        if ex >= 1:
+            return f"{ex:.0f} ex"
+        return "<1 ex" if self.data["ex"] else f"{v:.2f} div"

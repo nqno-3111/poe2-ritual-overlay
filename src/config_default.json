@@ -1,0 +1,26 @@
+{
+  "league": "auto",
+  "hotkey": "F7",
+  "p1_div": 1.0,
+  "p2_div": 5.0,
+  "p3_div": 10.0,
+  "show_maybe": true,
+  "deferred_sound": false,
+  "auto_reroll": true,
+  "reroll_wait": 0.7,
+  "always_show": [
+    "Mageblood",
+    "Headhunter"
+  ],
+  "ignore": [],
+  "sounds": {},
+  "item_sounds": [],
+  "sound": true,
+  "volume": 60,
+  "show_seconds": 15,
+  "window_title": "Path of Exile 2",
+  "stats": true,
+  "album": true,
+  "roll_limit": 0,
+  "update_repo": ""
+}
