@@ -19,11 +19,48 @@ if WINDOWS:
     u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
     u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    ENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    u32.EnumWindows.argtypes = [ENUM, wintypes.LPARAM]
+    u32.IsWindowVisible.argtypes = [wintypes.HWND]
+    for _f in (u32.GetClassNameW, u32.GetWindowTextW):
+        _f.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+
+
+def _name(hwnd, fn):
+    buf = ctypes.create_unicode_buffer(256)
+    fn(hwnd, buf, 256)
+    return buf.value
+
+
+def _is_game(hwnd, title):
+    """ดูจากชนิดหน้าต่างของตัวเกม ไม่ใช่แค่ชื่อ เพราะโฟลเดอร์หรือแท็บเว็บก็ชื่อ Path of Exile 2 ได้"""
+    kind = _name(hwnd, u32.GetClassNameW)
+    if kind == "POEWindowClass":
+        return "2" in _name(hwnd, u32.GetWindowTextW)
+    other = ("CabinetWClass", "ExploreWClass", "ApplicationFrameWindow", "Chrome_WidgetWin_1", "MozillaWindowClass")
+    return kind not in other and _name(hwnd, u32.GetWindowTextW).strip() == title
+
+
+def find_game(title):
+    """(hwnd, อยู่หน้าสุดไหม) ดูหน้าต่างที่ใช้อยู่ก่อน แล้วค่อยหาทั้งเครื่อง"""
+    hwnd = u32.GetForegroundWindow()
+    if hwnd and _is_game(hwnd, title):
+        return hwnd, True
+    found = []
+
+    def each(h, _):
+        if u32.IsWindowVisible(h) and _is_game(h, title):
+            found.append(h)
+            return False
+        return True
+    u32.EnumWindows(ENUM(each), 0)
+    return (found[0] if found else None), False
 
 
 def game_rect(title):
     """(x, y, w, h) ของพื้นที่เกม และเกมอยู่หน้าสุดไหม"""
-    hwnd = u32.FindWindowW(None, title)
+    hwnd, front = find_game(title)
     if not hwnd:
         return None, False
     r, pt = wintypes.RECT(), wintypes.POINT(0, 0)
@@ -31,7 +68,46 @@ def game_rect(title):
     u32.ClientToScreen(hwnd, ctypes.byref(pt))
     if r.right < 300 or r.bottom < 300:
         return None, False
-    return (pt.x, pt.y, r.right, r.bottom), u32.GetForegroundWindow() == hwnd
+    return (pt.x, pt.y, r.right, r.bottom), front
+
+
+def in_front(title):
+    hwnd = u32.GetForegroundWindow()
+    return bool(hwnd and _is_game(hwnd, title))
+
+
+def game_is_admin(title):
+    """เกมเปิดแบบ Run as administrator แต่โปรแกรมนี้ไม่ได้เปิดแบบนั้น = Windows ไม่ยอมให้เห็นปุ่มที่กดในเกม"""
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+        hwnd, _ = find_game(title)
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        k32, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        proc = k32.OpenProcess(0x1000, False, pid.value)         # ขอแค่ดูข้อมูลทั่วไปของโปรเซส
+        if not proc:
+            return ctypes.get_last_error() == 5
+        token = wintypes.HANDLE()
+        ok = adv.OpenProcessToken(proc, 0x0008, ctypes.byref(token))
+        denied = not ok and ctypes.get_last_error() == 5
+        if ok:
+            k32.CloseHandle(token)
+        k32.CloseHandle(proc)
+        return denied
+    except Exception:
+        return False
+
+
+def left_button():
+    """ปุ่มซ้ายจริง รองรับคนที่สลับปุ่มเมาส์"""
+    return 0x02 if u32.GetSystemMetrics(23) else 0x01
 
 
 def old_copy():

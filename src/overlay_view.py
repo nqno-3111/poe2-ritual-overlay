@@ -189,12 +189,14 @@ class Overlay(QWidget):
         self.anim.start() if big else self.anim.stop()
         self.off.start(int(seconds * 1000))
         self.show()
+        self.raise_()
         self.update()
 
     def refresh(self):
         """ของบางชิ้นถูกซื้อไปแล้ว วาดใหม่ที่เดิมและต่อเวลาแสดง"""
         self.off.start()
         self.show()
+        self.raise_()
         self.update()
 
     def show_message(self, txt, cx, y, seconds=1.8):
@@ -203,6 +205,7 @@ class Overlay(QWidget):
         self._place(cx - 420, y, 840, 80)
         self.off.start(int(seconds * 1000))
         self.show()
+        self.raise_()
         self.update()
 
     def clear(self):

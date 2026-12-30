@@ -36,186 +36,171 @@ class Hit:
 
 
 # ---------- หาตาราง ----------
-def _line_maps(img):
-    """เส้นตารางสีน้ำตาล: แดงมากกว่าน้ำเงิน และสว่างกว่าข้างๆ"""
-    b, _, r = cv2.split(img)
-    warm = cv2.subtract(r, b)
-    r2 = max(2, round(img.shape[0] / 540))
-    k = 2 * r2 + 1
-
-    def resp(axis):
-        ksize = (k, 1) if axis == 1 else (1, k)
-        opened = cv2.morphologyEx(warm, cv2.MORPH_OPEN, np.ones(ksize[::-1], np.uint8))
-        return np.minimum(cv2.subtract(warm, opened), 40).astype(np.float32) / 40
-    return resp(1), resp(0)
-
-
-def _score_map(v, h, p):
-    """คะแนนของทุกตำแหน่งมุมซ้ายบนที่เป็นไปได้ เมื่อช่องกว้าง p พิกเซล"""
-    H, W = v.shape
-    gh, gw = int(round(ROWS * p)), int(round(COLS * p))
-    if gh + 3 >= H or gw + 3 >= W:
-        return None
-    iv = cv2.integral(v)[:, 1:] - cv2.integral(v)[:, :-1]      # สะสมลงตามแนวตั้ง
-    ih = cv2.integral(h)[1:, :] - cv2.integral(h)[:-1, :]      # สะสมไปตามแนวนอน
-    colsum = (iv[gh:, :] - iv[:-gh, :]) / gh
-    rowsum = (ih[:, gw:] - ih[:, :-gw]) / gw
-    ny, nx = H - gh, W - gw
-    tot = np.zeros((ny, nx), np.float32)
-    for i in range(COLS + 1):
-        o = int(round(i * p))
-        if o + nx > colsum.shape[1]:
-            o = colsum.shape[1] - nx
-        tot += np.minimum(colsum[:ny, o:o + nx], .8) / (COLS + 1)
-    for j in range(ROWS + 1):
-        o = int(round(j * p))
-        if o + ny > rowsum.shape[0]:
-            o = rowsum.shape[0] - ny
-        tot += np.minimum(rowsum[o:o + ny, :nx], .8) / (ROWS + 1)
-    return tot
-
-
-def find_grid(img, screen_h=None, near=None, min_score=0.45):
-    """คืน Grid หรือ None ถ้าไม่ได้เปิดหน้าของสนองบรรณาการอยู่
-    near = ตำแหน่งที่เคยเจอ จะลองตรงนั้นก่อนเพื่อความเร็ว"""
-    if near is not None:
-        m = int(near.pitch * 1.3)
-        x0, y0 = max(0, int(near.x) - m), max(0, int(near.y) - m)
-        x1 = min(img.shape[1], int(near.x + COLS * near.pitch) + m)
-        y1 = min(img.shape[0], int(near.y + ROWS * near.pitch) + m)
-        g = _search(img[y0:y1, x0:x1], [near.pitch])
-        if g and g.score >= min_score:
-            return Grid(g.x + x0, g.y + y0, g.pitch, g.score)
-    base = (screen_h or img.shape[0]) * CELL_PER_HEIGHT
-    for ps in ([base], [base * f for f in np.linspace(.97, 1.03, 13)]):
-        g = _search(img, ps)
-        if g and g.score >= min_score:
-            return g
-    return None
-
-
-def still_there(img, g):
-    """ตารางยังอยู่ที่เดิมไหม ใช้ตอนรู้ตำแหน่งแน่แล้วแต่มีอะไรบังเส้นบางส่วน"""
-    return _valid_cells(img, g.x, g.y, g.pitch) >= .45
-
-
-def _search(img, pitches):
-    # ขั้นหยาบ: ให้ช่องกว้างราว 36 พิกเซล
-    f = min(1.0, 36 / pitches[0])
-    v, h = _line_maps(img)
-    if f < 1:
-        # ใช้ค่ามากสุดก่อนย่อ เส้นบางจะได้ไม่หาย
-        k = np.ones((int(np.ceil(1 / f)),) * 2, np.uint8)
-        vs = cv2.resize(cv2.dilate(v, k), None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST)
-        hs = cv2.resize(cv2.dilate(h, k), None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST)
-    else:
-        vs, hs = v, h
-    best = None
-    for p in pitches:
-        m = _score_map(vs, hs, p * f)
-        if m is None:
-            continue
-        _, s, _, (x, y) = cv2.minMaxLoc(m)
-        if best is None or s > best[0]:
-            best = (s, x / f, y / f, p)
-    if best is None:
-        return None
-    # ขั้นละเอียด: หาเส้นจริงทีละเส้น แล้ว fit เส้นตรง
-    _, x, y, p = best
-    xs = _refine(v, x, y, p, COLS, ROWS, 1)
-    ys = _refine(h, x, y, p, ROWS, COLS, 0)
-    if xs is None or ys is None:
-        return None
-    (x, px, sx), (y, py, sy) = xs, ys
-    if abs(px - py) > .03 * p:
-        return None
-    p = (px + py) / 2
-    # เส้นขอบกรอบหน้าต่างอาจหลอกให้เลื่อนไปหนึ่งช่อง เช็คว่าข้างในแต่ละช่องเป็นช่องของเกมจริง
-    good = {}
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            good[dx, dy] = _valid_cells(img, x + dx * p, y + dy * p, p)
-    dx, dy = max(good, key=lambda k: (good[k], -abs(k[0]) - abs(k[1])))
-    if good[dx, dy] < .6:
-        return None
-    return Grid(float(x + dx * p), float(y + dy * p), float(p), float((sx + sy) / 2))
+# ลายดอกจางๆ ของช่องว่างในหน้า Ritual ย่อเหลือ 24x24 (0-f) ใช้แต่ "รูปร่าง" ของลาย ไม่ใช้ความสว่าง
+# จึงไม่สนว่าเครื่องนั้นปรับ brightness, gamma หรือสีไว้เท่าไร
+C = 24
+_FLOWER = np.array([[int(ch, 16) for ch in row] for row in (
+    "ffffffffffffffffffffffff f00224222202222222262008 f24292942449b66226464428 f4466042b9bffd996422b448 "
+    "f2b92446bd9004d9b2446968 f426bb4dd402420db6bb9426 f2b4b94dd0699626da9b6926 f2449fffb2699944dffd4646 "
+    "f229bffff49bb96dfffdb425 f26bb42246bbb9962229b926 f4496066bbbbbbbb9620b648 f46b0469bdbbbbdbb6609668 "
+    "f44d069bbbddddbbb9929468 f26926999bddddbb9992b458 f094b29699bddd999644b648 f046d922469bb964424f4608 "
+    "f2469bfff96bb96dfff66425 f24449bbf669b966fd942628 f264664df6699969fd466428 f449bb49fb44644fb39bb448 "
+    "f29d9b649bb99bd66299dd26 f224d496466996664b44b425 f02292642244444244494408 f22424444222222242242209 "
+).split()], np.float32)
+_UNIT = (_FLOWER - _FLOWER.mean()) / _FLOWER.std()
 
 
 def _bg_mask(img):
-    """พิกเซลที่เป็นพื้นช่อง: ว่าง (เทาเกือบดำ), มีของ (น้ำเงินเข้ม), ใช้ไม่ได้ (แดงเข้ม)"""
+    """พิกเซลที่เป็นพื้นหลังไอเทม: น้ำเงินเข้ม หรือแดงเข้ม (ใช้ไม่ได้) ดูจากสัดส่วนสี ไม่ใช่ค่าความสว่าง"""
     a = img.astype(np.int16)
+    if a.size > 3000:                                    # จอที่สีดำไม่ดำสนิท (HDR, ปรับ brightness สูง) หักระดับดำออก
+        a = np.maximum(a - np.percentile(a.reshape(-1, 3)[::7], 3, axis=0).astype(np.int16), 0)
     b, g, r = a[..., 0], a[..., 1], a[..., 2]
-    # ช่วงกว้างพอสำหรับคนที่เร่ง brightness หรือเปิด HDR
-    empty = (a.max(2) <= 62) & (a.max(2) - a.min(2) <= 5)
     hi = np.maximum(g, r)
-    blue = (b >= 14) & (b <= 120) & (hi * 2 <= b) & (b - hi >= 10)
+    blue = (b >= 5) & (b <= 130) & (hi * 2 <= b + 4) & (b - hi >= 4)
     hi = np.maximum(g, b)
-    red = (r >= 14) & (r <= 120) & (hi * 3 <= r) & (r - hi >= 10)
-    return empty, blue, red
+    red = (r >= 8) & (r <= 130) & (hi * 5 <= r * 2) & (r - hi >= 6)
+    return blue, red
 
 
-# ลายดอกจางๆ ของช่องว่างในหน้า Ritual (ย่อเหลือ 16x16) ใช้ยืนยันว่าตารางวางตรงช่องจริง
-_EMPTY = np.array([[int(ch) for ch in row] for row in (
-    "9888898888988889 3011000000001103 4011011221101104 4111121111211114 3111211111121113 4012311111132104 "
-    "4111111221111114 4111112222111114 4110122222210114 4111112222111114 4011011221101104 4012321111232104 "
-    "4011211111121104 4111111111111114 4111111111111114 4011000000001104").split()], np.float32)
-_EMPTY = np.minimum(_EMPTY, 3)
-_EMPTY = (_EMPTY - _EMPTY.mean()) / _EMPTY.std()
+def _cells(img, g, s):
+    """ตัดตารางออกมาให้ช่องละ s พิกเซล คืน (ขาวดำ, สี) รูปทรง (ROWS, COLS, s, s[, 3])"""
+    k = s / g.pitch
+    A = np.array([[k, 0, -g.x * k + k / 2 - .5], [0, k, -g.y * k + k / 2 - .5]], np.float32)
+    n = max(1, int(round(g.pitch / s)))
+    q = cv2.warpAffine(cv2.blur(img, (n, n)), A, (COLS * s, ROWS * s), flags=cv2.INTER_LINEAR)
+    return (cv2.cvtColor(q, cv2.COLOR_BGR2GRAY).reshape(ROWS, s, COLS, s).transpose(0, 2, 1, 3),
+            q.reshape(ROWS, s, COLS, s, 3).transpose(0, 2, 1, 3, 4))
 
 
-def _valid_cells(img, x, y, p):
-    """สัดส่วนช่องที่ดูเป็นช่องของเกมจริง (0-1) โดยเน้นแถวและคอลัมน์ริม"""
-    if x < -p * .1 or y < -p * .1 or x + COLS * p > img.shape[1] + p * .1 or y + ROWS * p > img.shape[0] + p * .1:
-        return 0.0
-    s = 16
-    k = s / p
-    A = np.array([[k, 0, -x * k], [0, k, -y * k]], np.float32)
-    size = (COLS * s, ROWS * s)
-    _, b, r = _bg_mask(cv2.warpAffine(img, A, size, flags=cv2.INTER_NEAREST))
-    n = max(1, int(round(p / s)))
-    q = cv2.warpAffine(cv2.blur(img, (n, n)), A, size, flags=cv2.INTER_LINEAR).max(2).astype(np.float32)
-    cells = lambda m: m.reshape(ROWS, s, COLS, s).transpose(0, 2, 1, 3)
-    has_item = np.maximum(cells(b)[..., 2:-2, 2:-2].mean((2, 3)), cells(r)[..., 2:-2, 2:-2].mean((2, 3))) > .15
-    c = cells(q)
-    c = np.minimum(c, 2 * np.median(c, (2, 3), keepdims=True) + 1)
-    c = c - c.mean((2, 3), keepdims=True)
-    ncc = (c * _EMPTY).mean((2, 3)) / (c.std((2, 3)) + .3)
-    ok = has_item | (ncc > .45)
+def _look(img, g):
+    """(ความเหมือนช่องว่าง -1..1, สัดส่วนพื้นไอเทม 0..1) ของทุกช่อง"""
+    m = int(g.pitch)
+    x0, y0 = max(0, int(g.x) - m), max(0, int(g.y) - m)
+    cut = img[y0:int(g.y + ROWS * g.pitch) + m, x0:int(g.x + COLS * g.pitch) + m]
+    gray, col = _cells(cut, Grid(g.x - x0, g.y - y0, g.pitch), C)
+    q = gray.astype(np.float32)
+    q = np.minimum(q, np.percentile(q, 88, (2, 3), keepdims=True))     # เส้นขอบไม่ให้มีน้ำหนักเกินลาย
+    q -= q.mean((2, 3), keepdims=True)
+    like = (q * _UNIT).mean((2, 3)) / (q.std((2, 3)) + .25)
+    blue, red = _bg_mask(col)
+    back = np.maximum(blue[:, :, 3:-3, 3:-3].mean((2, 3)), red[:, :, 3:-3, 3:-3].mean((2, 3)))
+    return like, back
+
+
+def _valid(img, g):
+    """สัดส่วนช่องที่เป็นช่องของเกมจริง โดยเน้นแถวและคอลัมน์ริม เพราะวางเลื่อนหนึ่งช่องจะเห็นที่ริม"""
+    p = g.pitch
+    if g.x < -p * .1 or g.y < -p * .1 or g.x + COLS * p > img.shape[1] + p * .1 or g.y + ROWS * p > img.shape[0] + p * .1:
+        return 0.0, 0
+    like, back = _look(img, g)
+    ok = (like > .45) | (back > .12)
     edge = np.mean([ok[:, 0].mean(), ok[:, -1].mean(), ok[0].mean(), ok[-1].mean()])
-    return float(ok.mean() * .5 + edge * .5)
+    return float(ok.mean() * .5 + edge * .5), int((like > .5).sum())
 
 
-def _refine(m, x, y, p, n, other, axis):
-    H, W = m.shape
-    if axis == 1:
-        a, b = max(0, int(y)), min(H, int(y + other * p))
-        prof, start = m[a:b, :].mean(0), x
-    else:
-        a, b = max(0, int(x)), min(W, int(x + other * p))
-        prof, start = m[:, a:b].mean(1), y
-    r = max(3, int(p * .07))
-    idx, pos, val = [], [], []
-    for i in range(n + 1):
-        c = int(round(start + i * p))
-        lo, hi = max(0, c - r), min(len(prof), c + r + 1)
-        if hi - lo < 3:
-            continue
-        w = prof[lo:hi]
-        k = int(w.argmax())
-        val.append(min(1.0, float(w[max(0, k - 1):k + 2].sum())))
-        if w[k] > .05:
-            ww = w[max(0, k - 1):k + 2]
-            idx.append(i)
-            pos.append(lo + max(0, k - 1) + float((ww * np.arange(len(ww))).sum() / ww.sum()))
-    if len(idx) < n * .6:
+def still_there(img, g):
+    """ตารางยังอยู่ที่เดิมไหม ใช้ตอนรู้ตำแหน่งแน่แล้ว"""
+    return _valid(img, g)[0] >= .45
+
+
+def _at_scale(gray, pitch):
+    """หาตำแหน่งตารางเมื่อช่องกว้างราว pitch พิกเซล คืน (คะแนน, Grid)"""
+    f = C / pitch
+    size = (int(round(gray.shape[1] * f)), int(round(gray.shape[0] * f)))
+    if size[0] < COLS * C or size[1] < ROWS * C:
+        return 0.0, None
+    q = cv2.resize(gray, size, interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_LINEAR)
+    m = cv2.matchTemplate(q, _FLOWER.astype(np.uint8) * 10, cv2.TM_CCOEFF_NORMED)
+    # ช่องว่างหนึ่งช่องคือหนึ่งยอด รวมคะแนนของ 12x10 ตำแหน่งที่ห่างกันพอดีช่อง (ยอมเพี้ยนได้ 1 พิกเซล)
+    peak = np.clip(cv2.dilate(m, np.ones((3, 3))) - .35, 0, .4)
+    H, W = peak.shape
+    nx, ny = W - (COLS - 1) * C, H - (ROWS - 1) * C
+    if nx < 1 or ny < 1:
+        return 0.0, None
+    row = sum(peak[:, i * C:i * C + nx] for i in range(COLS))
+    tot = sum(row[j * C:j * C + ny] for j in range(ROWS))
+    _, s, _, (x, y) = cv2.minMaxLoc(tot)
+    # หาตำแหน่งละเอียดจากยอดของทุกช่องว่าง แล้ว fit เส้นตรง
+    C_, R_, X_, Y_ = [], [], [], []
+    for j in range(ROWS):
+        for i in range(COLS):
+            cx, cy = x + i * C, y + j * C
+            x0, y0 = max(0, cx - 3), max(0, cy - 3)
+            w = m[y0:cy + 4, x0:cx + 4]
+            _, v, _, (u, t) = cv2.minMaxLoc(w)
+            if v < .5:
+                continue
+            dx = dy = 0.0
+            if 0 < u < w.shape[1] - 1:
+                a, b, c = w[t, u - 1:u + 2]
+                dx = float((a - c) / (2 * (a - 2 * b + c) - 1e-9))
+            if 0 < t < w.shape[0] - 1:
+                a, b, c = w[t - 1:t + 2, u]
+                dy = float((a - c) / (2 * (a - 2 * b + c) - 1e-9))
+            C_.append(i), R_.append(j), X_.append(x0 + u + dx), Y_.append(y0 + t + dy)
+    if len(C_) < 8 or len(set(C_)) < 2 or len(set(R_)) < 2:
+        return 0.0, None
+    # x = gx + p*คอลัมน์, y = gy + p*แถว ใช้ p ตัวเดียวกัน
+    n = len(C_)
+    A = np.zeros((2 * n, 3))
+    A[:n, 0], A[:n, 2], A[n:, 1], A[n:, 2] = 1, C_, 1, R_
+    v = np.array(X_ + Y_)
+    keep = np.ones(2 * n, bool)
+    for _ in range(3):
+        sol = np.linalg.lstsq(A[keep], v[keep], rcond=None)[0]
+        err = np.abs(A @ sol - v)
+        keep = err < max(.6, 2.5 * np.median(err))
+    k, ky = gray.shape[1] / size[0], gray.shape[0] / size[1]     # สเกลจริงหลังปัดขนาดเป็นจำนวนเต็ม
+    return float(s), Grid(float(sol[0] * k + k / 2 - .5), float(sol[1] * ky + ky / 2 - .5), float(sol[2] * k))
+
+
+def _settle(img, g):
+    """ลองเลื่อนทีละหนึ่งช่องรอบๆ เลือกตำแหน่งที่ทุกช่องริมเป็นช่องจริง"""
+    best = None
+    for dy in (-2, -1, 0, 1, 2):
+        for dx in (-3, -2, -1, 0, 1, 2, 3):
+            t = Grid(g.x + dx * g.pitch, g.y + dy * g.pitch, g.pitch)
+            v, n = _valid(img, t)
+            key = (round(v, 3), -abs(dx) - abs(dy))
+            if best is None or key > best[0]:
+                best = key, t, v, n
+    _, t, v, n = best
+    t.score = v
+    return t if v >= .72 and n >= 8 else None
+
+
+def find_grid(img, screen_h=None, near=None, wide=True):
+    """คืน Grid หรือ None ถ้าไม่ได้เปิดหน้าของสนองบรรณาการอยู่
+    near = ตำแหน่งที่เคยเจอ ลองตรงนั้นก่อน   wide = ลองขนาด UI อื่นด้วย (จอ 16:10, 4:3 หรือภาพที่ถูกย่อ)"""
+    if near is not None:
+        v, n = _valid(img, near)
+        if v >= .8 and (n >= 8 or v >= .9):
+            return Grid(near.x, near.y, near.pitch, v)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    base = (screen_h or img.shape[0]) * CELL_PER_HEIGHT
+    first = [near.pitch] if near is not None else []
+    first += [base, img.shape[1] * 9 / 16 * CELL_PER_HEIGHT]       # UI ตามความสูงจอ หรือตามความกว้าง
+    tried = []
+
+    def attempt(pitches, need):
+        got = []
+        for p in pitches:
+            if p < 20 or any(abs(p / t - 1) < .004 for t in tried):
+                continue
+            tried.append(p)
+            s, g = _at_scale(gray, p)
+            if g and s >= need and abs(g.pitch / p - 1) < .05:
+                got.append((s, g))
+        for s, g in sorted(got, key=lambda x: -x[0])[:3]:
+            g = _settle(img, g)
+            if g:
+                return g
         return None
-    idx, pos = np.array(idx, float), np.array(pos)
-    k, c = np.polyfit(idx, pos, 1)
-    ok = np.abs(pos - (k * idx + c)) < max(1.5, .02 * p)
-    if ok.sum() < n * .6:
-        return None
-    k, c = np.polyfit(idx[ok], pos[ok], 1)
-    return c, k, float(np.mean(val)) * ok.sum() / (n + 1)
+    g = attempt(first, 2)
+    if g or not wide:
+        return g
+    return attempt([base * 1.02 ** i for i in range(-28, 13)], 2)
 
 
 # ---------- เทียบไอคอน ----------
@@ -301,20 +286,17 @@ def score(X, refs):
     return (X @ MR - mx * mu) / (np.sqrt(np.maximum(vx, 1e-5)) * sd)
 
 
-def occupied(small):
-    """ช่องไหนมีของ และช่องไหนเป็นภาพขาวดำ (เกมวาดของที่บรรณาการไม่พอเป็นสีเทา)"""
-    occ = np.zeros((ROWS, COLS), bool)
+def occupied(img, grid, small):
+    """ช่องไหนมีของ (ไม่เหมือนช่องว่าง) และช่องไหนเป็นภาพขาวดำ (เกมวาดของที่บรรณาการไม่พอเป็นสีเทา)"""
+    like, back = _look(img, grid)
+    occ = (back > .12) | (like < .4)
     gray = np.zeros((ROWS, COLS), bool)
-    _, blue, red = _bg_mask(small)
-    for r in range(ROWS):
-        for c in range(COLS):
-            sl = np.s_[r * S + 4:(r + 1) * S - 4, c * S + 4:(c + 1) * S - 4]
-            t = small[sl].astype(int)
-            mx, chroma = t.max(2), t.max(2) - t.min(2)
-            lit = mx > 40
-            occ[r, c] = (blue[sl] | red[sl]).mean() > .15 or lit.mean() > .10
-            core = lit[:, :-9] if c >= 0 else lit
-            gray[r, c] = core.sum() > 20 and (chroma[:, :-9][core] > .22 * mx[:, :-9][core]).mean() < .12
+    t = small.reshape(ROWS, S, COLS, S, 3).transpose(0, 2, 1, 3, 4)[:, :, 4:-4, 4:-13].astype(int)
+    mx = t.max(4)
+    chroma = mx - t.min(4)
+    lit = mx > np.maximum(40, np.percentile(mx, 40, (2, 3), keepdims=True))
+    n = lit.sum((2, 3))
+    gray = (n > 20) & (((chroma > .22 * mx) & lit).sum((2, 3)) < .12 * np.maximum(n, 1))
     return occ, gray
 
 
@@ -334,12 +316,26 @@ def check_item(img, grid, hit):
     """ดูช่องเดียวที่เพิ่งคลิก: "deferred" ผ่อนแล้ว, "open" ยังไม่ผ่อน, "gone" ของหายไป (ซื้อแล้ว)"""
     x, y, w, h = grid.rect(hit.col, hit.row, hit.w, hit.h)
     cut = img[max(0, round(y)):round(y + h), max(0, round(x)):round(x + w)]
-    cell = cv2.resize(cut, (hit.w * S, hit.h * S), interpolation=cv2.INTER_AREA)
-    if _deferred(cell):
+    if _deferred(cv2.resize(cut, (hit.w * S, hit.h * S), interpolation=cv2.INTER_AREA)):
         return "deferred"
-    _, blue, red = _bg_mask(cell)
-    core = cell[4:-4, 4:-4].max(2)
-    return "gone" if (blue | red).mean() < .05 and (core > 40).mean() < .05 else "open"
+    like = _look(img, grid)[0][hit.row:hit.row + hit.h, hit.col:hit.col + hit.w]
+    return "gone" if like.min() > .5 else "open"
+
+
+def _red_ground(big, pad):
+    """พิกเซลพื้นแดงของช่องที่ใช้ไม่ได้ พื้นจริงเป็นสีเรียบและไม่มีน้ำเงินปน ต่างจากไอเทมที่ตัวเองเป็นสีแดง"""
+    out = np.zeros(big.shape[:2], bool)
+    blue, red = _bg_mask(big)
+    for r in range(ROWS):
+        for c in range(COLS):
+            sl = np.s_[pad + r * S:pad + (r + 1) * S, pad + c * S:pad + (c + 1) * S]
+            m = red[sl]
+            if m.mean() < .12 or blue[sl].mean() > .03:
+                continue
+            v = big[sl][..., 2][m].astype(np.float32)
+            if v.std() < .22 * v.mean():
+                out[sl] = m
+    return out
 
 
 def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
@@ -355,9 +351,9 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
     f = max(1, int(round(grid.pitch / S)))
     src = cv2.blur(img, (f, f)) if f > 1 else img
     big = cv2.warpAffine(src, A, (COLS * S + 2 * pad, ROWS * S + 2 * pad), flags=cv2.INTER_LINEAR)
-    occ, gry = occupied(big[pad:-pad, pad:-pad])
+    occ, gry = occupied(img, grid, big[pad:-pad, pad:-pad])
     raw = big.copy()
-    big[_bg_mask(big)[2]] = BG             # พื้นแดง (ใช้ไม่ได้) → น้ำเงิน จะได้เทียบกับชุดเดียวกัน
+    big[_red_ground(big, pad)] = BG       # พื้นแดง (ใช้ไม่ได้) → น้ำเงิน จะได้เทียบกับชุดเดียวกัน
     fl = _soft(big).astype(np.float32) / 255
     cands = []
     shifts = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)]
@@ -391,7 +387,8 @@ def scan(img, grid, matcher, ok=0.78, sure_gap=0.03):
         best[:, top] = fine
         for (c, r), row in zip(cells, best):
             o = np.argsort(-row)[:14]
-            if row[o[0]] < ok:
+            clear = len(o) > 1 and row[o[0]] >= .64 and row[o[0]] - row[o[1]] >= .1    # โดนบังบางส่วนแต่ไม่มีตัวอื่นใกล้เคียง
+            if row[o[0]] < ok and not clear:
                 continue
             nm = [names[i] for i in o if row[i] >= row[o[0]] - sure_gap]
             cands.append(Hit(c, r, w, h, float(row[o[0]]), list(dict.fromkeys(nm))))

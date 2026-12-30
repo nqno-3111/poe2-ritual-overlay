@@ -1,8 +1,12 @@
 """ราคาและไอคอนจาก poe.ninja เก็บไว้ในเครื่อง ดึงใหม่ไม่เกินชั่วโมงละครั้ง"""
 import base64
 import hashlib
+import http.client
 import json
+import os
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -21,10 +25,27 @@ UNIQUES = ["UniqueWeapons", "UniqueArmours", "UniqueAccessories", "UniqueFlasks"
            "UniqueCharms", "UniqueJewels", "UniqueTablets"]
 
 
-def _get(url, limit=30_000_000):
+def _get(url, limit=30_000_000, tries=3):
+    """ลองซ้ำเมื่อเน็ตสะดุดหรือเซิร์ฟเวอร์ให้รอ"""
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read(limit)
+    for n in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return r.read(limit)
+        except urllib.error.HTTPError as e:
+            if n == tries - 1 or e.code not in (408, 429, 500, 502, 503, 504):
+                raise
+        except (OSError, http.client.HTTPException):
+            if n == tries - 1:
+                raise
+        time.sleep((1, 3, 6)[n])
+
+
+def _write(path, data):
+    """เขียนให้เสร็จก่อนค่อยสลับ ปิดเครื่องกลางคันแล้วไฟล์ไม่เสีย"""
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
 
 
 def _api(path, **q):
@@ -92,6 +113,7 @@ class PriceDB:
         self.file = self.dir / "prices.json"
         self.data = {"ts": 0, "league": "", "ex": 0, "chaos": 0, "items": []}
         self.by_name = {}
+        self.missing = 0
 
     # ---------- โหลด ----------
     def load(self, league="auto", force=False, log=print):
@@ -99,32 +121,41 @@ class PriceDB:
             self._use(json.loads(self.file.read_text("utf-8")))
         except Exception:
             pass
-        fresh = time.time() - self.data["ts"] < MAX_AGE and league in ("auto", self.data["league"])
-        if fresh and not force:
-            return "cache"
-        try:
-            d = self._download(league, log)
-        except Exception as e:
-            if self.data["items"]:
+        d = self.data
+        fresh = bool(d["items"]) and 0 <= time.time() - d["ts"] < MAX_AGE and league in ("auto", d["league"])
+        how = "cache"
+        if force or not fresh or d.get("failed"):
+            # หมวดที่พลาดรอบก่อนดึงใหม่เฉพาะหมวดนั้น หมวดที่ดีแล้วไม่ต้องดึงซ้ำ
+            only = d.get("failed") if fresh and not force and all("cat" in i for i in d["items"]) else None
+            try:
+                new = self._download(league, log, only)
+                _write(self.file, json.dumps(new, ensure_ascii=False).encode())
+                self._use(new)
+                how = "new"
+            except Exception as e:
+                if not d["items"]:
+                    raise
                 log(f"ต่อ poe.ninja ไม่ได้ ใช้ราคาเดิมไปก่อน ({e})")
-                return "old"
-            raise
-        self.file.write_text(json.dumps(d, ensure_ascii=False), "utf-8")
-        self._use(d)
-        self._get_icons(log)
-        return "new"
+                how = "old"
+        self._get_icons(log)                         # เช็คทุกครั้ง เผื่อรอบก่อนปิดไปกลางทาง
+        return how
 
     def _use(self, d):
         self.data = d
         self.by_name = {i["name"]: i for i in d["items"]}
 
-    def _download(self, league, log):
+    def _download(self, league, log, only=None):
         if league == "auto":
             league = _api("/leagues")[0]["id"]           # ตัวแรกคือลีกปัจจุบัน
+        old = self.data if self.data["league"] == league else {"items": [], "ex": 0, "chaos": 0, "ts": 0}
         items, core, failed = [], {}, []
         jobs = [(t, "/exchange/current/overview", parse_exchange) for t in EXCHANGE] + \
                [(t, "/stash/current/item/overview", parse_uniques) for t in UNIQUES]
         for n, (t, path, parse) in enumerate(jobs, 1):
+            keep = [i for i in old["items"] if i.get("cat") == t]
+            if only is not None and t not in only:
+                items += keep
+                continue
             log(f"กำลังดึงราคา {n}/{len(jobs)}: {t}")
             try:
                 d = _api(path, league=league, type=t)
@@ -136,6 +167,7 @@ class PriceDB:
                     raise ValueError("no divine rate")
                 got = list(parse(d))
                 for g in got:
+                    g["cat"] = t
                     for f in ("v", "lo", "hi"):
                         g[f] *= k
                 items += got
@@ -143,37 +175,46 @@ class PriceDB:
                     core = c
             except Exception as e:
                 failed.append(t)
+                items += keep                        # ใช้ราคาเดิมของหมวดนี้ ดีกว่าหายทั้งหมวด
                 log(f"ข้าม {t}: {e}")
             time.sleep(.4)
         if not items:
             raise RuntimeError("poe.ninja ไม่ส่งราคากลับมา")
         r = core.get("rates") or {}
-        return {"ts": time.time(), "league": league, "ex": _num(r.get("exalted")) or 0,
-                "chaos": _num(r.get("chaos")) or 0, "items": items, "failed": failed}
+        return {"ts": old["ts"] if only is not None else time.time(), "league": league,
+                "ex": _num(r.get("exalted")) or old["ex"], "chaos": _num(r.get("chaos")) or old["chaos"],
+                "items": items, "failed": failed}
 
     # ---------- ไอคอน ----------
     def icon_path(self, url):
         return self.icons / (hashlib.md5(url.encode()).hexdigest() + ".img")
 
-    def _get_icons(self, log):
-        todo = sorted({i["icon"] for i in self.data["items"]
+    def _lacking(self):
+        return sorted({i["icon"] for i in self.data["items"]
                        if _icon_ok(i["icon"]) and not self.icon_path(i["icon"]).exists()})
-        done = [0]
 
-        def one(url):
-            try:
-                b = _get(url, 2_000_000)
-                if b[:4] in (b"RIFF", b"\x89PNG"):
-                    self.icon_path(url).write_bytes(b)
-            except Exception:
-                pass
-            done[0] += 1
-            if done[0] % 20 == 0 or done[0] == len(todo):
-                log(f"กำลังโหลดไอคอน {done[0]}/{len(todo)} (ครั้งแรกครั้งเดียว)")
-            time.sleep(.05)
-        if todo:
+    def _get_icons(self, log):
+        """โหลดไอคอนที่ขาด ตัวที่พลาดลองใหม่อีกรอบ ขาดตัวไหน = มองไม่เห็นไอเทมนั้น"""
+        for attempt in range(3):
+            todo = self._lacking()
+            if not todo:
+                break
+            done = [0]
+
+            def one(url):
+                try:
+                    b = _get(url, 2_000_000, 2)
+                    if cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_UNCHANGED) is not None:
+                        _write(self.icon_path(url), b)
+                except Exception:
+                    pass
+                done[0] += 1
+                if done[0] % 20 == 0 or done[0] == len(todo):
+                    log(f"กำลังโหลดไอคอน {done[0]}/{len(todo)}" + (" (ครั้งแรกครั้งเดียว)" if not attempt else " (รอบเก็บตก)"))
+                time.sleep(.05)
             with ThreadPoolExecutor(4) as ex:
                 list(ex.map(one, todo))
+        self.missing = len(self._lacking())
 
     def references(self):
         """รายการสำหรับ Matcher อ่านไฟล์แบบที่รองรับชื่อโฟลเดอร์ภาษาไทย"""
@@ -182,8 +223,13 @@ class PriceDB:
             p = self.icon_path(i["icon"])
             if i["name"] in seen or not p.exists():
                 continue
-            im = cv2.imdecode(np.frombuffer(p.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
-            if im is None or im.ndim != 3:
+            b = p.read_bytes()
+            im = cv2.imdecode(np.frombuffer(b, np.uint8), cv2.IMREAD_UNCHANGED) if b else None
+            if im is None:
+                p.unlink(missing_ok=True)            # ไฟล์เสีย ลบให้โหลดใหม่รอบหน้า
+                self.missing += 1
+                continue
+            if im.ndim != 3:
                 continue
             if im.shape[2] == 3:
                 im = cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)

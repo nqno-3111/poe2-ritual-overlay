@@ -5,6 +5,30 @@ import os
 import sys
 import time
 import traceback
+
+HOME = os.path.dirname(os.path.abspath(__file__))        # หาไว้ก่อน ตอนพังแล้วหาไม่ได้
+
+
+def crash(kind, err, tb):
+    """เปิดไม่ขึ้นต้องบอกว่าเพราะอะไร (pythonw ไม่มีจอให้เห็น error)"""
+    text = "".join(traceback.format_exception(kind, err, tb))
+    here = HOME
+    try:
+        os.makedirs(os.path.join(here, "data"), exist_ok=True)
+        with open(os.path.join(here, "data", "crash.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        text = "เขียนไฟล์ในโฟลเดอร์นี้ไม่ได้ ย้ายไปไว้ที่อื่น เช่น Desktop\n\n" + text
+    if issubclass(kind, ImportError):
+        text = "ไลบรารีไม่ครบหรือเสีย ปิดแล้วลบโฟลเดอร์ .venv จากนั้นเปิด START.bat ใหม่\n\n" + text
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text[-1500:] if len(text) > 1500 else text, "PoE2 Ritual Overlay: เปิดไม่ได้", 0x10)
+    elif sys.stderr:
+        sys.stderr.write(text)
+
+
+sys.excepthook = crash
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +56,8 @@ CONFIG = HERE / "config.json"
 LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
-VERSION = "3.5"
+FAIL = DATA / "last_fail.jpg"
+VERSION = "3.6"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -83,6 +108,7 @@ class Worker(QObject):
         self.net = ThreadPoolExecutor(1)
         self.cpu = ThreadPoolExecutor(1)
         self.near = {}
+        self.dark = False
 
     def load(self, league, force=False):
         self.net.submit(self._load, league, force)
@@ -119,6 +145,9 @@ class Worker(QObject):
             else:
                 img = win.grab(rect)
                 g = find_grid(img, near=self.near.get(size))
+                if not g:                            # เก็บภาพล่าสุดที่หาไม่เจอไว้ในเครื่อง ใช้แนบรายงานปัญหา
+                    cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tofile(str(FAIL))
+            self.dark = float(img[::16, ::16].mean()) < 1.5      # จับได้แต่จอดำ = เกมเป็น Fullscreen แท้
             took = time.perf_counter() - t
             hits = scan(img, g, matcher) if g else []
             shot = self._crop(img, g) if g else None
@@ -212,6 +241,7 @@ class Main(QWidget):
         self.cfg = load_config()
         self.db = self.matcher = None
         self.busy = self.relaunch = False
+        self.since = 0                               # เริ่มอ่านจอเมื่อไร ใช้กันค้าง
         self.was_down = self.was_click = True
         self.armed = False                           # เปิดหน้า Ritual อยู่ (รู้จากการสแกนที่เจอครั้งล่าสุด)
         self.turn = 0                                # เลขรอบการสุ่ม ใช้ทิ้งผลที่มาช้ากว่าการสุ่มครั้งใหม่
@@ -277,6 +307,8 @@ class Main(QWidget):
         row.addWidget(self.b_up)
         self.repo = QLineEdit(self.cfg["update_repo"], placeholderText=REPO)
         self.repo.editingFinished.connect(self.save)
+        self.b_rep = QPushButton("สร้างไฟล์แจ้งปัญหา")
+        self.b_rep.clicked.connect(lambda: self.report())
         self.b_old = QPushButton("ย้อนกลับเวอร์ชันก่อน")
         self.b_old.clicked.connect(lambda: self.rollback())
         self.b_old.setEnabled((BACKUP / f"{updater.NAME}.zip").exists())
@@ -284,7 +316,7 @@ class Main(QWidget):
         tabs.addTab(page(("ปุ่มสแกน", self.key), self.auto, ("รอหลังคลิกสุ่ม", self.wait),
                          ("แสดงค้างไว้", self.sec), ("เตือนเมื่อสุ่มครบ", self.lim),
                          self.maybe, self.alb, self.rec,
-                         ("GitHub สำหรับอัปเดต", self.repo), self.b_old), "ทั่วไป")
+                         ("GitHub สำหรับอัปเดต", self.repo), self.b_old, self.b_rep), "ทั่วไป")
         tabs.addTab(page(("เขียว (ไม่มีเสียง) ตั้งแต่", self.t0), ("ฟ้า ตั้งแต่", self.t1),
                          ("ม่วง ตั้งแต่", self.t2), ("ส้ม ตั้งแต่", self.t3),
                          QLabel("เข็มขัด (ชมพู) และ Omen (ขาวแดง) เริ่มที่ราคาขั้นฟ้า"),
@@ -319,7 +351,12 @@ class Main(QWidget):
         self.work.update_ready.connect(self.on_prepared)
         self.tap = QTimer(self, singleShot=True, interval=450, timeout=self.look)
         self.after = QTimer(self, singleShot=True, timeout=lambda: self.fire(True))
+        self.again = QTimer(self, singleShot=True, timeout=self.reload)
         self.reload()
+        self.warned = False
+        if win.WINDOWS:
+            self.guard = QTimer(self, interval=5000, timeout=self.look_admin)
+            self.guard.start()
         self.peek()
         self.hourly = QTimer(self, interval=61 * 60 * 1000, timeout=self.reload)
         self.hourly.timeout.connect(self.peek)
@@ -596,8 +633,11 @@ class Main(QWidget):
                         sound=self.snd.isChecked(), stats=self.rec.isChecked(), album=self.alb.isChecked(),
                         roll_limit=self.lim.value(), update_repo=updater.clean_repo(self.repo.text()) or REPO)
         tmp = CONFIG.with_suffix(".tmp")             # เขียนไฟล์สำรองก่อนสลับ ค่าจะไม่หายถ้าเครื่องดับกลางคัน
-        tmp.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), "utf-8")
-        os.replace(tmp, CONFIG)
+        try:
+            tmp.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), "utf-8")
+            os.replace(tmp, CONFIG)
+        except OSError as e:                         # แอนตี้ไวรัสหรือ OneDrive จับไฟล์อยู่ ครั้งหน้าค่อยเขียน
+            log(f"บันทึกค่าไม่ได้: {e}")
         self.was_down = True                         # กันปุ่มที่เพิ่งเลือกทำงานทันที
         if self.db:
             self.show_ready()
@@ -614,28 +654,65 @@ class Main(QWidget):
             self.fill_sounds()                       # มีรายชื่อไอเทมให้ค้นแล้ว
         self.b_ref.setEnabled(True)
         self.show_ready(" (ราคาเก่า ต่อเน็ตไม่ได้)" if how == "old" else "")
+        if how == "old" or db.missing or db.data.get("failed"):
+            self.again.start(90_000)                 # ยังไม่ครบ ลองเก็บส่วนที่ขาดอีกที
 
     def show_ready(self, extra=""):
         d = self.db.data
         when = datetime.fromtimestamp(d["ts"]).strftime("%d/%m %H:%M")
-        miss = f"\nหมวดที่ดึงไม่ได้: {', '.join(d['failed'])}" if d.get("failed") else ""
+        miss = f"\nหมวดที่ดึงไม่ได้: {', '.join(d['failed'])} (กำลังลองใหม่)" if d.get("failed") else ""
+        if self.db.missing:
+            miss += f"\nไอคอนยังไม่ครบ ขาด {self.db.missing} ตัว ไอเทมพวกนั้นจะยังมองไม่เห็น (กำลังลองใหม่)"
         then = " ครั้งแรกครั้งเดียว แล้วคลิกสุ่มได้เลย" if self.cfg["auto_reroll"] else ""
         self.state.setText(f"พร้อมแล้ว เปิดหน้า Ritual แล้วกด {self.cfg['hotkey']}{then}\n"
                            f"ลีก {d['league']} • {len(d['items'])} รายการ • ราคาเมื่อ {when}{extra}{miss}")
 
     def on_fail(self, msg):
         self.b_ref.setEnabled(True)
+        if self.db is None and msg.startswith("โหลดราคา"):
+            msg += "\nจะลองใหม่เองใน 20 วินาที"
+            self.again.start(20_000)
         self.state.setText(msg)
+
+    def look_admin(self):
+        if win.game_is_admin(self.cfg["window_title"]):
+            self.state.setText("เกมเปิดแบบ Run as administrator โปรแกรมจึงมองไม่เห็นปุ่มที่กดในเกม\n"
+                               "ปิดโปรแกรมนี้ แล้วคลิกขวา START.bat เลือก Run as administrator")
+            self.warned = True
+        elif self.warned and self.db:
+            self.warned = False
+            self.show_ready()
+
+    def report(self):
+        """รวมไฟล์สำหรับส่งให้ดูปัญหา อยู่ในเครื่องจนกว่าผู้ใช้จะส่งเอง"""
+        import platform
+        import zipfile
+        d = self.db.data if self.db else {}
+        rect, front = win.game_rect(self.cfg["window_title"]) if win.WINDOWS else (None, False)
+        info = [f"version {VERSION}", f"python {sys.version}", platform.platform(), f"game {rect} front={front}",
+                f"admin_problem {win.WINDOWS and win.game_is_admin(self.cfg['window_title'])}", f"capture_hide {self.hidden_ok}",
+                *(f"screen {s.name()} {s.geometry()} x{s.devicePixelRatio()}" for s in QApplication.screens()),
+                f"league {d.get('league')} items {len(d.get('items', []))} failed {d.get('failed')}",
+                f"icons missing {self.db.missing if self.db else '-'}", f"busy {self.busy} armed {self.armed}", str(self.cfg)]
+        out = DATA / "report.zip"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("info.txt", "\n".join(info))
+            for f in (LOG, DATA / "crash.txt", DATA / "fault.txt", FAIL):
+                if f.exists():
+                    z.write(f, f.name)
+        self.last.setText("สร้าง report.zip แล้ว ข้างในมีภาพหน้าจอเกมครั้งล่าสุดที่หาตารางไม่เจอ ดูก่อนส่งให้คนอื่น")
+        if win.WINDOWS:
+            os.startfile(DATA)
 
     # ---------- วงรอบหลัก ----------
     def tick(self):
         down = win.key_down(win.KEYS[self.cfg["hotkey"]])
         pressed, self.was_down = down and not self.was_down, down
-        click = win.key_down(0x01)
+        click = win.key_down(win.left_button())
         clicked, self.was_click = click and not self.was_click, click
         esc = win.key_down(0x1B)                     # ต้องถามทุกรอบ ไม่งั้นได้การกดเก่าค้างมา
         if self.armed or self.overlay.isVisible():
-            front = win.game_rect(self.cfg["window_title"])[1]
+            front = win.in_front(self.cfg["window_title"])
             if esc:                                  # Esc ปิดหน้า Ritual แล้ว เลิกรอการคลิกสุ่ม
                 self.disarm()
                 self.overlay.clear()
@@ -656,6 +733,11 @@ class Main(QWidget):
                 self.tapped = self.row_at_cursor()
                 if self.tapped and self.tapped["tier"] in (*GOOD, "check"):
                     self.tap.start()
+        if self.busy and time.monotonic() - self.since > 8:
+            log("อ่านจอค้าง เริ่มตัวอ่านใหม่")
+            self.work.cpu = ThreadPoolExecutor(1)
+            self.busy = False
+            self.turn += 1
         if pressed:
             self.after.stop()
             self.fire()
@@ -729,7 +811,7 @@ class Main(QWidget):
         if not self.matcher:
             self.overlay.show_message("กำลังโหลดราคา รอสักครู่", rect[0] + rect[2] / 2, rect[1] + 40)
             return
-        self.busy = True
+        self.busy, self.since = True, time.monotonic()
         self.tap.stop()
         self.asked = (auto, self.turn)
         self.overlay.clear()
@@ -778,7 +860,10 @@ class Main(QWidget):
             else:
                 self.retry = True
             if not auto:
-                self.overlay.show_message("ไม่เจอหน้า Ritual", rect[0] + rect[2] / 2, rect[1] + 40)
+                why = ("จับภาพเกมไม่ได้ ตั้งเกมเป็น Windowed Fullscreen" if self.work.dark
+                       else "ไม่เจอตาราง Ritual เลื่อนเมาส์ออกจากตารางแล้วกดใหม่")
+                self.last.setText("ครั้งล่าสุด: " + why)
+                self.overlay.show_message(why, rect[0] + rect[2] / 2, rect[1] + 40, 3)
             return
         self.fails = 0
         rows = self.judge(hits)
@@ -851,7 +936,6 @@ def main():
     QLocale.setDefault(en)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(True)
-    sys.excepthook = lambda *a: log("".join(traceback.format_exception(*a)))
     # เปิดซ้อนสองตัวแล้วเสียงกับกรอบจะทับกัน ล็อกไว้ที่เดียวทั้งเครื่อง แม้แตก zip ไว้คนละโฟลเดอร์
     temp = QStandardPaths.writableLocation(QStandardPaths.TempLocation)
     lock = QLockFile(str(Path(temp) / "poe2-ritual-overlay.lock"))
@@ -864,8 +948,12 @@ def main():
                "\n\nปิดหน้าต่าง PoE2 Ritual Overlay ตัวเก่าก่อน แล้วกด Retry")
         if QMessageBox.warning(None, "PoE2 Ritual Overlay", ask, QMessageBox.Retry | QMessageBox.Ignore) != QMessageBox.Retry:
             break
+    import faulthandler
+    fault = open(DATA / "fault.txt", "w")            # ต้องเปิดค้างไว้ตลอด
+    faulthandler.enable(fault)
     w = Main()
     w.show()
+    sys.excepthook = lambda *a: log("".join(traceback.format_exception(*a)))    # เปิดขึ้นแล้ว error ย่อยจดลง log พอ
     code = app.exec()
     w.work.net.shutdown(wait=False, cancel_futures=True)
     w.work.cpu.shutdown(wait=False, cancel_futures=True)
