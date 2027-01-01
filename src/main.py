@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDou
                                QMessageBox, QTabWidget, QVBoxLayout, QWidget)
 
 import updater
+from soundpack import Pack, remote as remote_pack
 import win
 from engine import Grid, Matcher, check_item, find_grid, scan, still_there
 from overlay_view import COLOR, GOOD, Overlay, losing, paint, rank, sounds_for, summary, worth
@@ -57,7 +58,7 @@ LOG = DATA / "log.txt"
 ALBUM = DATA / "album"
 BACKUP = DATA / "backup"
 FAIL = DATA / "last_fail.jpg"
-VERSION = "3.8"
+VERSION = "3.9"
 REPO = "nqno-3111/poe2-ritual-overlay"        # ที่ดึงเวอร์ชันใหม่ เปลี่ยนได้ในแท็บทั่วไป
 
 
@@ -103,6 +104,7 @@ class Worker(QObject):
     checked = Signal(object, str, int)
     update_found = Signal(object, str, bool)
     update_ready = Signal(object, str)
+    pack_found = Signal(str, str, bool)
 
     def __init__(self):
         super().__init__()
@@ -175,8 +177,23 @@ class Worker(QObject):
         return img[y:int(g.y + 11.4 * p), x:int(g.x + 12.6 * p)].copy(), (g.x - x, g.y - y, p)
 
     # ---------- อัปเดตโปรแกรม ----------
-    def find_update(self, repo, folders, asked):
+    def find_update(self, repo, folders, asked, take=False):
+        """take = เอาชุดเสียงใหม่มาใช้เลย  ไม่งั้นแค่บอกว่ามี"""
+        self.net.submit(self._find_sounds, repo, asked, asked or take)
         self.net.submit(self._find_update, repo, folders, asked)
+
+    def _find_sounds(self, repo, asked, take):
+        how, err = "", ""
+        try:
+            d, pack = remote_pack(repo) if repo else None, Pack(DATA / "pack")
+            if pack.behind(d):
+                if take:
+                    pack.install(repo, d)
+                how = "done" if take else "new"
+        except Exception as e:
+            log(f"อัปเดตชุดเสียงไม่ได้: {e}")
+            err = f"อัปเดตเสียงไม่ได้: {e}"
+        self.pack_found.emit(how, err, asked)
 
     def _find_update(self, repo, folders, asked):
         """asked = ผู้ใช้กดปุ่มเอง  ถ้าไม่ใช่ ดูแค่ GitHub และไม่บอกข้อผิดพลาด"""
@@ -257,7 +274,10 @@ class Main(QWidget):
         self.overlay = Overlay()
         self.hidden_ok = win.WINDOWS and win.hide_from_capture(self.overlay.winId())
         self.player = Player(DATA, log, self)
-        self.player.setup(self.cfg["volume"], self.cfg["sounds"])
+        self.pack = Pack(DATA / "pack")
+        self.snd_note = self.new_ver = ""
+        self.new_snd = False
+        self.load_sounds()
         self.rows, self.view, self.tapped = [], None, None
         self.stats = Stats(DATA, log)
         self.fails = self.smooth = 0                 # อ่านพลาดติดกัน / อ่านได้ดีติดกันกี่ครั้ง
@@ -293,6 +313,8 @@ class Main(QWidget):
         self.ignore = QLineEdit(", ".join(self.cfg["ignore"]))
         self.maybe = QCheckBox("ขึ้นเส้นประที่ของรูปซ้ำซึ่งอาจแพง เช่น Chaos Orb กับ Perfect Chaos Orb", checked=self.cfg["show_same_art"])
         self.snd = QCheckBox("เปิดเสียง", checked=self.cfg["sound"])
+        self.psnd = QCheckBox("ใช้ชุดเสียงของโปรแกรม (กดอัปเดตเพื่อรับเสียงล่าสุด)", checked=self.cfg["pack_sounds"])
+        self.psnd.toggled.connect(lambda on: (self.cfg.update(pack_sounds=on), self.sounds_changed()))
 
         self.rec = QCheckBox("จดสถิติทุกรอบ", checked=self.cfg["stats"])
         self.alb = QCheckBox("เก็บภาพเมื่อเจอเข็มขัดแพง หรือของตั้งแต่ขั้น 2", checked=self.cfg["album"])
@@ -310,7 +332,7 @@ class Main(QWidget):
         row = QHBoxLayout()
         row.addWidget(self.b_ref)
         row.addWidget(self.b_img)
-        self.b_up = QPushButton("อัปเดตโปรแกรม")
+        self.b_up = QPushButton("อัปเดตโปรแกรม / เสียง")
         self.b_up.clicked.connect(lambda: self.look_update())
         row.addWidget(self.b_up)
         self.repo = QLineEdit(self.cfg["update_repo"], placeholderText=REPO)
@@ -358,6 +380,7 @@ class Main(QWidget):
         self.work.scanned.connect(self.on_scan)
         self.work.checked.connect(self.on_check)
         self.work.update_found.connect(self.on_update)
+        self.work.pack_found.connect(self.on_pack)
         self.work.update_ready.connect(self.on_prepared)
         self.tap = QTimer(self, singleShot=True, interval=450, timeout=self.look)
         self.after = QTimer(self, singleShot=True, timeout=lambda: self.fire(True))
@@ -389,11 +412,22 @@ class Main(QWidget):
         lay = QVBoxLayout(w)
         top = QFormLayout()
         top.addRow(self.snd)
+        top.addRow(self.psnd)
         top.addRow("ความดัง", self.vol)
         lay.addLayout(top)
         lay.addWidget(box)
         self.fill_sounds()
         return w
+
+    def load_sounds(self, volume=None):
+        pack = self.pack.events() if self.cfg["pack_sounds"] else {}
+        self.player.setup(self.cfg["volume"] if volume is None else volume, self.cfg["sounds"], pack)
+
+    def pick_pack(self, r):
+        """ไฟล์ที่ผู้ใช้ตั้งเองตามสีมาก่อนเสียงเฉพาะชิ้นของชุดเสียง"""
+        if not self.cfg["pack_sounds"] or self.cfg["sounds"].get(r["tier"]):
+            return None
+        return self.pack.pick(r, self.db.data["chaos"])
 
     def fill_sounds(self):
         g = self.sgrid
@@ -409,19 +443,29 @@ class Main(QWidget):
             g.addWidget(b, r, c)
             return b
 
-        def shown(f):
-            lab = QLabel(Path(f).name if f else "เสียงในตัว")
+        def shown(f, pack=None):
+            lab = QLabel(Path(f).name if f else f"ชุดเสียง: {pack['name']}" if pack else "เสียงในตัว")
             lab.setToolTip(str(f or ""))
             return lab
         r = 0
         for key, text in EVENTS.items():
             own = self.cfg["sounds"].get(key)
             g.addWidget(QLabel(text), r, 0)
-            g.addWidget(shown(own), r, 1)
+            g.addWidget(shown(own, self.pack.d["events"].get(key) if self.cfg["pack_sounds"] else None), r, 1)
             button("ฟัง", lambda k=key: self.player.play(k), r, 2)
             button("เลือกไฟล์", lambda k=key: self.pick_event(k), r, 3)
             button("ใช้เสียงเดิม", lambda k=key: self.reset_event(k), r, 4).setEnabled(bool(own))
             r += 1
+        extra = [(f"{s['div']:g} div ขึ้นไป" if "div" in s else f"{s['chaos']:g}c ขึ้นไป", s) for s in self.pack.d["prices"]]
+        extra += list(self.pack.d["items"].items())
+        if extra and self.cfg["pack_sounds"]:
+            g.addWidget(QLabel(f"<b>จากชุดเสียงของโปรแกรม (ชุดที่ {self.pack.d['v']})</b>"), r, 0, 1, 5)
+            r += 1
+            for text, s in extra:
+                g.addWidget(QLabel(text), r, 0)
+                g.addWidget(shown(None, s), r, 1)
+                button("ฟัง", lambda s=s: self.player.play([str(self.pack.folder / s["file"])]), r, 2)
+                r += 1
         g.addWidget(QLabel("<b>เสียงเฉพาะไอเทม</b>"), r, 0, 1, 5)
         r += 1
         for name, f in self.cfg["item_sounds"]:
@@ -452,7 +496,7 @@ class Main(QWidget):
             return None
 
     def sounds_changed(self):
-        self.player.setup(self.cfg["volume"], self.cfg["sounds"])
+        self.load_sounds()
         self.save()
         self.fill_sounds()
 
@@ -488,20 +532,40 @@ class Main(QWidget):
     # ---------- อัปเดตโปรแกรม ----------
     def peek(self):
         """ตอนเปิดและทุกชั่วโมง: บอกบนปุ่มว่ามีของใหม่ ไม่ติดตั้งเองจนกว่าจะกด"""
-        self.work.find_update(self.cfg["update_repo"], [], False)
+        self.work.find_update(self.cfg["update_repo"], [], False, self.booting and self.cfg["auto_update"])
 
     def look_update(self):
         where = [QStandardPaths.writableLocation(x) for x in (QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation)]
         self.b_up.setEnabled(False)
-        self.last.setText("กำลังหาเวอร์ชันใหม่")
+        self.last.setText("กำลังหาเวอร์ชันและเสียงใหม่")
         self.work.find_update(updater.clean_repo(self.repo.text()) or REPO, [w for w in where if w], True)
+
+    def name_button(self):
+        self.b_up.setText(f"อัปเดตเป็น {self.new_ver}" if self.new_ver else
+                          "มีเสียงใหม่ กดอัปเดต" if self.new_snd else "อัปเดตโปรแกรม / เสียง")
+
+    def on_pack(self, how, err, asked):
+        """ผลของชุดเสียง มาก่อนผลของตัวโปรแกรมเสมอ  เสียงใหม่ใช้ได้ทันที ไม่ต้องเปิดโปรแกรมใหม่"""
+        self.snd_note = err
+        if how == "done":
+            self.pack = Pack(DATA / "pack")
+            self.load_sounds()
+            self.fill_sounds()
+            self.snd_note = f"ได้เสียงใหม่แล้ว (ชุดที่ {self.pack.d['v']})"
+            if not asked:
+                self.last.setText(self.snd_note)
+        if not err:
+            self.new_snd = how == "new"
+        self.name_button()
 
     def on_update(self, got, err, asked):
         self.b_up.setEnabled(True)
+        if got:
+            self.new_ver = got[0]
+            self.name_button()
         if not asked:
             first, self.booting = self.booting, False
             if got:
-                self.b_up.setText(f"อัปเดตเป็น {got[0]}")
                 if first and self.cfg["auto_update"]:        # เฉพาะตอนเพิ่งเปิด ไม่ปิดโปรแกรมใส่ระหว่างเล่น
                     try:
                         self.quiet = True
@@ -514,7 +578,10 @@ class Main(QWidget):
         if got:
             self.offer(got[1], got[2])
             return
-        self.last.setText(err or f"ใช้เวอร์ชัน {VERSION} อยู่ ไม่เจอเวอร์ชันใหม่กว่านี้")
+        self.last.setText(" • ".join(x for x in (self.snd_note or "เสียงเป็นชุดล่าสุดแล้ว",
+                                                 err or f"โปรแกรม {VERSION} เป็นตัวล่าสุดแล้ว") if x))
+        if not err:
+            return
         if QMessageBox.question(self, "อัปเดตโปรแกรม", (err + "\n" if err else "") + "ไม่เจอเวอร์ชันใหม่ใน Downloads"
                                 "\nเลือกไฟล์ zip เองไหม") == QMessageBox.Yes:
             f, _ = QFileDialog.getOpenFileName(self, "เลือกไฟล์อัปเดต", "", "zip (*.zip)")
@@ -647,7 +714,7 @@ class Main(QWidget):
         names = lambda w: [n.strip() for n in w.text().split(",") if n.strip()]
         vol = self.vol.value()
         if vol != self.cfg["volume"]:
-            self.player.setup(vol, self.cfg["sounds"])
+            self.load_sounds(vol)
         self.cfg.update(hotkey=self.key.currentText(), min_chaos=self.t0.value(), p1_div=self.t1.value(), p2_div=self.t2.value(), p3_div=self.t3.value(),
                         show_same_art=self.maybe.isChecked(), show_state=self.st.isChecked(), auto_update=self.aup.isChecked(),
                         auto_reroll=self.auto.isChecked(), wait=round(self.wait.value(), 2),
@@ -925,7 +992,7 @@ class Main(QWidget):
             last = {tuple(r["hit"].names) for r in rows if r["hit"].state == "last" and r["tier"] in GOOD}
             alert = ["last"] if self.cfg["show_state"] and last - self.last_told else []
             self.last_told = last
-            self.player.play(alert + sounds_for(rows))
+            self.player.play(alert + sounds_for(rows, self.pick_pack))
 
     # ---------- ทดลองกับไฟล์ ----------
     def try_file(self):

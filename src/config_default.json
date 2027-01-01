@@ -14,6 +14,7 @@
   "ignore": [],
   "sounds": {},
   "item_sounds": [],
+  "pack_sounds": true,
   "sound": true,
   "volume": 60,
   "show_seconds": 15,

@@ -58,12 +58,13 @@ def import_file(src, folder):
 class Player(QObject):
     def __init__(self, data, log, parent=None):
         super().__init__(parent)
-        self.data, self.log, self.volume, self.custom = Path(data), log, 60, {}
+        self.data, self.log, self.volume, self.custom, self.pack = Path(data), log, 60, {}, {}
         self.queue = []
         self.next = QTimer(self, singleShot=True, timeout=self._step)
 
-    def setup(self, volume, custom):
-        self.volume, self.custom = volume, dict(custom)
+    def setup(self, volume, custom, pack=None):
+        """custom = ไฟล์ที่ผู้ใช้เลือกเอง มาก่อน pack = ชุดเสียงของโปรแกรม"""
+        self.volume, self.custom, self.pack = volume, dict(custom), dict(pack or {})
         k = .75 * 32000 * volume / 100
         for name, x in {
             # เสียงเลเวลอัปแต่งเอง: คอร์ดไล่ขึ้นสองช่วง ปิดด้วยประกายระฆัง
@@ -88,8 +89,10 @@ class Player(QObject):
 
     def path(self, item):
         if item in EVENTS:
-            own = self.custom.get(item)
-            return Path(own) if own and Path(own).exists() else self.data / f"{item}.wav"
+            for f in (self.custom.get(item), self.pack.get(item)):
+                if f and Path(f).exists():
+                    return Path(f)
+            return self.data / f"{item}.wav"
         return Path(item)
 
     def _step(self):

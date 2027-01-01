@@ -76,11 +76,13 @@ def losing(rows):
                   key=lambda r: -r["v"])
 
 
-def sounds_for(rows):
+def sounds_for(rows, pick=lambda r: None):
     """หนึ่งเสียงต่อหนึ่งชิ้น เรียงจากแพงสุด ไม่เกิน 4 ชิ้น ขั้น p0 มีแต่สี ไม่มีเสียง
-    ของที่ค้างข้ามรอบ (กรอบทองของเกม) ไม่ร้องซ้ำ จะได้รู้ว่าเสียงดังเพราะของใหม่"""
-    good = [r for r in worth(rows) if not r["hit"].deferred and (r["own"] or r["tier"] != "p0")]
-    return [r["own"] or r["tier"] for r in good[:4]]
+    ของที่ค้างข้ามรอบ (กรอบทองของเกม) ไม่ร้องซ้ำ จะได้รู้ว่าเสียงดังเพราะของใหม่
+    pick = เสียงเฉพาะชิ้นจากชุดเสียงของโปรแกรม ใช้เมื่อผู้ใช้ไม่ได้ตั้งเสียงของชิ้นนั้นเอง"""
+    out = [r["own"] or pick(r) or (r["tier"] if r["tier"] != "p0" else None)
+           for r in worth(rows) if not r["hit"].deferred]
+    return [s for s in out if s][:4]
 
 
 def summary(rows):
